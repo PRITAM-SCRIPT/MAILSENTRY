@@ -12,6 +12,9 @@ from enum import StrEnum
 
 from pydantic import BaseModel, ConfigDict, Field
 
+SPF_LOOKUP_LIMIT = 10
+"""DNS-querying terms allowed per SPF evaluation (RFC 7208 section 4.6.4)."""
+
 
 class CheckStatus(StrEnum):
     """Outcome of a single security check.
@@ -140,3 +143,65 @@ class MXRecordSet(BaseModel):
     records: tuple[MXRecord, ...] = ()
     null_mx: bool = False
     error: str | None = None
+
+
+class SPFMechanism(BaseModel):
+    """One parsed SPF term (mechanism or modifier).
+
+    ``raw`` keeps the original token so output can show exactly what the zone
+    publishes, while ``name``/``qualifier``/``argument``/``cidr`` are the parsed
+    parts used for policy checks. ``qualifier`` is ``"+"`` (the SPF default)
+    when the record omits it. Modifiers (``redirect=``, ``exp=``) carry no
+    qualifier and are flagged with ``is_modifier``.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    raw: str
+    name: str
+    qualifier: str = "+"
+    argument: str | None = None
+    cidr: str | None = None
+    is_modifier: bool = False
+
+
+class SPFResult(BaseModel):
+    """Result of analysing one domain's SPF policy.
+
+    ``status`` reports the DNS lookup outcome, while ``errors``/``warnings``
+    report what the record means. An SPF record that is published but invalid
+    (two records, bad syntax, lookup limit exceeded) is therefore ``OK`` at the
+    DNS level and carries an error, which matters because RFC 7208 turns each of
+    those conditions into a ``permerror`` for receivers.
+
+    ``lookup_count`` is the number of DNS-querying terms evaluated, including
+    those reached through ``include`` and ``redirect``; it is compared against
+    the RFC 7208 limit of 10 held in ``lookup_limit``.
+
+    ``all_qualifier`` is the *effective* qualifier: when the record ends in
+    ``redirect=`` instead of ``all``, the qualifier reached through the redirect
+    is reported, because that is the result receivers apply.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    domain: str
+    status: LookupStatus
+    records: tuple[str, ...] = ()
+    mechanisms: tuple[SPFMechanism, ...] = ()
+    all_qualifier: str | None = None
+    lookup_count: int = 0
+    lookup_limit: int = SPF_LOOKUP_LIMIT
+    errors: tuple[str, ...] = ()
+    warnings: tuple[str, ...] = ()
+    error: str | None = None
+
+    @property
+    def record(self) -> str | None:
+        """The single SPF record, or ``None`` when zero or several exist."""
+        return self.records[0] if len(self.records) == 1 else None
+
+    @property
+    def is_valid(self) -> bool:
+        """Whether the published record parses and is RFC 7208 compliant."""
+        return self.status is LookupStatus.OK and not self.errors

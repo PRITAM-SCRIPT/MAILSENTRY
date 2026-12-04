@@ -25,12 +25,14 @@ from cli.display import (
     render_domain_validation,
     render_email_validation,
     render_mx_records,
+    render_spf,
 )
 from core import PROJECT_NAME, __version__
-from core.models import AppSettings, DNSRecordSet, LookupStatus, MXRecordSet
+from core.models import AppSettings, DNSRecordSet, LookupStatus, MXRecordSet, SPFResult
 from core.validator import validate_domain, validate_email_address
 from modules.dns_lookup import DNSResolver, collect_dns_records
 from modules.mx_checker import check_mx
+from modules.spf_checker import check_spf
 from utils.logger import configure_logging
 
 DEFAULT_TIMEOUT = 5.0
@@ -64,7 +66,7 @@ class MenuEntry:
 
 MENU_ENTRIES: tuple[MenuEntry, ...] = (
     MenuEntry(key="1", label="Check Email Address", available=True),
-    MenuEntry(key="2", label="Analyze Domain Security (DNS + MX)", available=True),
+    MenuEntry(key="2", label="Analyze Domain Security (DNS + MX + SPF)", available=True),
     MenuEntry(key="3", label="Bulk Analysis", available=False, target_phase="Phase 8"),
     MenuEntry(key="4", label="View Scan History", available=False, target_phase="Phase 8"),
     MenuEntry(key="5", label="Exit", available=True),
@@ -134,7 +136,7 @@ def check(
     ctx: typer.Context,
     email: str = typer.Argument(..., help="Email address to validate, e.g. security@example.com"),
 ) -> None:
-    """Validate an email address, then inspect its domain's DNS and MX records."""
+    """Validate an email address, then inspect its domain's DNS, MX and SPF records."""
     settings = _settings(ctx)
     with error_boundary():
         valid = _analyze_email(settings, email)
@@ -150,7 +152,7 @@ def domain(
         ..., metavar="DOMAIN", help="Domain to validate, e.g. example.com"
     ),
 ) -> None:
-    """Validate a domain and inspect its DNS and MX configuration."""
+    """Validate a domain and inspect its DNS, MX and SPF configuration."""
     settings = _settings(ctx)
     with error_boundary():
         usable = _analyze_domain(settings, target)
@@ -174,7 +176,7 @@ def _analyze_email(settings: AppSettings, raw: str) -> bool:
 
     _render_dns_overview(settings, result.domain)
     if not settings.quiet:
-        print_note("SPF, DKIM and DMARC analysis is added in Phases 3-5.")
+        print_note("DKIM and DMARC analysis is added in Phases 4-5.")
     return True
 
 
@@ -193,32 +195,53 @@ def _analyze_domain(settings: AppSettings, target: str) -> bool:
 
     missing = _render_dns_overview(settings, result.domain)
     if not settings.quiet:
-        print_note("SPF, DKIM and DMARC checks are added in Phases 3-5.")
+        print_note("DKIM and DMARC checks are added in Phases 4-5.")
     return not missing
 
 
 def _render_dns_overview(settings: AppSettings, domain: str) -> bool:
-    """Query and render DNS + MX for a domain.
+    """Query and render DNS, MX and SPF for a domain.
 
     Returns:
         ``True`` when DNS definitively reports that the domain does not exist.
     """
-    record_sets, mx_set = _collect_dns(settings, domain)
-    render_dns_records(record_sets)
-    render_mx_records(mx_set)
+    checks = _collect_dns(settings, domain)
+    render_dns_records(checks.record_sets)
+    render_mx_records(checks.mx_set)
+    render_spf(checks.spf)
 
-    missing = any(record_set.status is LookupStatus.NOT_FOUND for record_set in record_sets)
+    missing = any(record_set.status is LookupStatus.NOT_FOUND for record_set in checks.record_sets)
     if missing:
         print_warning(f"{domain} does not exist in DNS, so it cannot receive mail.")
     return missing
 
 
-def _collect_dns(
-    settings: AppSettings, domain: str
-) -> tuple[tuple[DNSRecordSet, ...], MXRecordSet]:
-    """One resolver, one pass: A/AAAA/TXT and MX for a domain."""
+@dataclass(frozen=True)
+class DomainChecks:
+    """Everything one domain analysis collects, gathered in a single DNS pass."""
+
+    record_sets: tuple[DNSRecordSet, ...]
+    mx_set: MXRecordSet
+    spf: SPFResult
+
+
+def _collect_dns(settings: AppSettings, domain: str) -> DomainChecks:
+    """One resolver, one pass: A/AAAA/TXT, MX and SPF for a domain.
+
+    The TXT set collected for the DNS table is handed to the SPF checker so the
+    same records are never queried twice.
+    """
     resolver = DNSResolver(settings)
-    return collect_dns_records(resolver, domain), check_mx(resolver, domain)
+    record_sets = collect_dns_records(resolver, domain)
+    txt_set = next(
+        (record_set for record_set in record_sets if record_set.record_type == "TXT"),
+        None,
+    )
+    return DomainChecks(
+        record_sets=record_sets,
+        mx_set=check_mx(resolver, domain),
+        spf=check_spf(resolver, domain, txt_set=txt_set),
+    )
 
 
 def _settings(ctx: typer.Context) -> AppSettings:

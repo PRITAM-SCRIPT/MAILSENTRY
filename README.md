@@ -4,7 +4,7 @@
 
 Developed by **Pritam Waghoskar** · Python 3.11+ · CLI · Kali Linux / Linux
 
-> **Status: Phase 1 of 10 complete.** Syntax validation and the CLI foundation work today. DNS, MX, SPF, DKIM, DMARC analysis, scoring, reporting, history and bulk mode are still being built. This README is updated at every phase and only claims implemented features.
+> **Status: Phase 3 of 10 complete.** Syntax validation, DNS/MX lookup and SPF policy analysis work today. DKIM, DMARC, scoring, reporting, history and bulk mode are still being built. This README is updated at every phase and only claims implemented features.
 
 ---
 
@@ -14,10 +14,11 @@ Developed by **Pritam Waghoskar** · Python 3.11+ · CLI · Kali Linux / Linux
 | --- | --- |
 | Interactive menu and banner | Implemented |
 | `check` — email syntax validation, part extraction, domain normalization | Implemented |
-| `domain` — domain normalization and syntax validation | Implemented |
+| `domain` — domain normalization, syntax validation, DNS + MX + SPF assessment | Implemented |
+| A / AAAA / TXT / NS record overview | Implemented |
+| MX lookup, null-MX detection, host resolution | Implemented |
+| SPF parsing, bounded include/redirect walk, lookup-limit reporting | Implemented |
 | Global options `--version`, `--timeout`, `--quiet`, `--verbose` | Implemented |
-| DNS / MX analysis | Phase 2 |
-| SPF analysis | Phase 3 |
 | DKIM selector checks | Phase 4 |
 | DMARC analysis | Phase 5 |
 | Unified scoring + recommendations | Phase 6 |
@@ -34,7 +35,9 @@ pip install -r requirements.txt        # runtime dependencies
 pip install -r requirements-dev.txt    # runtime + pytest + ruff
 ```
 
-Phase 1 performs **no network requests**, so the tool is safe to run anywhere.
+`check` is fully offline (syntax only). `domain` performs **read-only DNS queries**
+(A, AAAA, TXT, NS, MX, and the SPF `include`/`redirect` chain) — it never sends
+email, never authenticates and never enumerates mailboxes.
 
 ## Usage
 
@@ -45,17 +48,17 @@ python mailsentry.py
 # Validate an email address (syntax only, offline)
 python mailsentry.py check security@example.com
 
-# Validate and normalize a domain
+# Validate a domain and assess DNS + MX + SPF
 python mailsentry.py domain example.com
 
 # Options
 python mailsentry.py --version
-python mailsentry.py --timeout 3 --verbose check security@example.com
-python mailsentry.py --quiet domain example.com
+python mailsentry.py --timeout 3 --verbose domain example.com
+python mailsentry.py --quiet check security@example.com
 python mailsentry.py --help
 ```
 
-Example output:
+Example output (`check`):
 
 ```
 ╭───────────────────── MailSentry ─────────────────────╮
@@ -78,15 +81,49 @@ Status          VALID
 Syntax only: MailSentry does not confirm that this mailbox exists.
 ```
 
+`domain` prints one table per check (box borders omitted here):
+
+```
+DNS Records
+Type  Status  Value
+A     OK      172.66.147.243, 104.20.23.154
+AAAA  OK      2606:4700:10::6814:179a, 2606:4700:10::ac42:93f3
+TXT   OK      _k2n1y4vw3qtb4skdx9e7dxt97qrmmq9, v=spf1 -all
+
+Mail Exchangers (MX)
+Priority  Host         Addresses
+       0  . (null MX)  domain does not accept mail (RFC 7505)
+
+SPF Policy
+Field          Value
+Domain         example.com
+Status         VALID
+Record         v=spf1 -all
+Mechanisms     -all
+all qualifier  -all (fail)
+DNS lookups    0 / 10
+```
+
+`Status: VALID` means the DNS answer was obtained and the record parses — it is
+not a judgement of policy strength (`-all` vs `~all` vs `+all` is scored in
+Phase 6). SPF results keep **DNS outcome** (`Status`) separate from **record
+health** (errors/warnings): a published but malformed policy is reported as a
+valid DNS answer carrying a permerror, not as a failed lookup. `DNS lookups
+n / 10` counts `include`/`redirect` hops against the RFC 7208 limit. A domain
+with no SPF record reports `NO_ANSWER` with an explanatory note, which is a
+finding — not a tool error.
+
 ## Testing and linting
 
 ```bash
-pytest              # 53 offline unit/CLI tests
+pytest              # 124 offline unit/CLI tests
 ruff check .        # lint
 ruff format .       # format
 ```
 
-Tests use no network access; every DNS interaction in later phases will be mocked for unit tests, with real-DNS tests marked `integration`.
+Tests use no network access: every DNS interaction is mocked in unit tests. Live
+DNS checks are run manually against domains we control or public reference
+domains (`google.com`, `github.com`, `iana.org`).
 
 ## Design principles
 
@@ -98,10 +135,16 @@ Tests use no network access; every DNS interaction in later phases will be mocke
 ## Architecture
 
 ```
-mailsentry.py → cli/commands.py → core/validator.py
+mailsentry.py → cli/commands.py ─┬→ core/validator.py   (syntax, offline)
+                                 ├→ modules/dns_lookup.py  (A/AAAA/TXT/NS/MX)
+                                 ├→ modules/mx_checker.py
+                                 └→ modules/spf_checker.py
                       ↓
                cli/display.py (Rich rendering)
 ```
+
+`core/` and `modules/` never import Rich or Typer, so every check is usable by
+scoring, reports and bulk mode without going through the terminal.
 
 Full details and the module map: [`docs/architecture.md`](docs/architecture.md).
 Project status and the exact next step: [`PROJECT_PROGRESS.md`](PROJECT_PROGRESS.md).

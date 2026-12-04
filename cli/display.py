@@ -25,6 +25,7 @@ from core.models import (
     LookupStatus,
     MXRecord,
     MXRecordSet,
+    SPFResult,
 )
 
 console = Console()
@@ -38,6 +39,13 @@ LOOKUP_STYLES: dict[LookupStatus, str] = {
     LookupStatus.TIMEOUT: "bold yellow",
     LookupStatus.ERROR: "bold red",
     LookupStatus.SKIPPED: "dim",
+}
+
+SPF_QUALIFIER_MEANING: dict[str, str] = {
+    "+": "pass",
+    "-": "fail",
+    "~": "softfail",
+    "?": "neutral",
 }
 
 STATUS_STYLES: dict[CheckStatus, str] = {
@@ -265,3 +273,53 @@ def _mx_addresses(record: MXRecord) -> str:
     if record.error:
         parts.append(f"[red]{record.error}[/red]")
     return " | ".join(parts) if parts else "[dim]no address[/dim]"
+
+
+def render_spf(result: SPFResult) -> None:
+    """Render the SPF policy of a domain.
+
+    The verdict shown is about the record itself (published and RFC 7208
+    compliant), not a security score: ``+all`` is reported as a warning because
+    it is valid syntax with no protective value.
+    """
+    if result.status is not LookupStatus.OK:
+        rows = [
+            ("Domain", f"[bold]{result.domain}[/bold]"),
+            ("Status", f"[{LOOKUP_STYLES[result.status]}]{result.status.value}[/]"),
+        ]
+        if result.error:
+            rows.append(("Reason", result.error))
+        if result.status is LookupStatus.NO_ANSWER:
+            rows.append(
+                (
+                    "Note",
+                    "No SPF record: receivers have no list of authorized senders, "
+                    "so this domain can be spoofed more easily.",
+                )
+            )
+        console.print(_result_table("SPF Policy", rows))
+        return
+
+    verdict = "VALID" if result.is_valid else "INVALID"
+    verdict_status = CheckStatus.PASS if result.is_valid else CheckStatus.FAIL
+    rows = [
+        ("Domain", f"[bold]{result.domain}[/bold]"),
+        ("Status", f"[{STATUS_STYLES[verdict_status]}]{verdict}[/]"),
+    ]
+    if result.record:
+        rows.append(("Record", result.record))
+    if len(result.records) > 1:
+        rows.append(("Duplicate records", " | ".join(result.records)))
+    if result.mechanisms:
+        rows.append(("Mechanisms", ", ".join(term.raw for term in result.mechanisms)))
+    if result.all_qualifier:
+        meaning = SPF_QUALIFIER_MEANING.get(result.all_qualifier, "unknown")
+        rows.append(("all qualifier", f"{result.all_qualifier}all ({meaning})"))
+    rows.append(("DNS lookups", f"{result.lookup_count} / {result.lookup_limit}"))
+
+    console.print(_result_table("SPF Policy", rows))
+
+    for error in result.errors:
+        print_error(error)
+    for warning in result.warnings:
+        print_warning(warning)

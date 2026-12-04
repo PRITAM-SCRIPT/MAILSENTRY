@@ -2,8 +2,8 @@
 
 The CLI is exercised as a user would call it. DNS is stubbed at the
 ``cli.commands._collect_dns`` seam so these tests stay offline and deterministic;
-the real resolver behaviour is covered by ``tests/test_dns.py`` and
-``tests/test_mx.py``.
+the real resolver behaviour is covered by ``tests/test_dns.py``,
+``tests/test_mx.py`` and ``tests/test_spf.py``.
 """
 
 from __future__ import annotations
@@ -12,13 +12,13 @@ from unittest.mock import MagicMock, patch
 
 from typer.testing import CliRunner
 
-from cli.commands import app
-from core.models import DNSRecordSet, LookupStatus, MXRecord, MXRecordSet
+from cli.commands import DomainChecks, app
+from core.models import DNSRecordSet, LookupStatus, MXRecord, MXRecordSet, SPFResult
 
 runner = CliRunner()
 
 
-def _offline_dns() -> tuple[tuple[DNSRecordSet, ...], MXRecordSet]:
+def _offline_dns() -> DomainChecks:
     """Fixed DNS data used instead of a live lookup."""
     record_sets = (
         DNSRecordSet(
@@ -40,7 +40,14 @@ def _offline_dns() -> tuple[tuple[DNSRecordSet, ...], MXRecordSet]:
         status=LookupStatus.OK,
         records=(MXRecord(host="mx.acme-corp.org", priority=10, addresses=("192.0.2.25",)),),
     )
-    return record_sets, mx_set
+    spf = SPFResult(
+        domain="acme-corp.org",
+        status=LookupStatus.OK,
+        records=("v=spf1 -all",),
+        all_qualifier="-",
+        lookup_count=0,
+    )
+    return DomainChecks(record_sets=record_sets, mx_set=mx_set, spf=spf)
 
 
 def _run(args: list[str], input: str | None = None):
@@ -103,7 +110,7 @@ def test_domain_normalizes_input() -> None:
     assert "VALID" in result.output
 
 
-def test_domain_renders_dns_and_mx_tables() -> None:
+def test_domain_renders_dns_mx_and_spf() -> None:
     result = _run(["--quiet", "domain", "acme-corp.org"])
 
     assert result.exit_code == 0
@@ -111,6 +118,9 @@ def test_domain_renders_dns_and_mx_tables() -> None:
     assert "Mail Exchangers (MX)" in result.output
     assert "mx.acme-corp.org" in result.output
     assert "192.0.2.25" in result.output
+    assert "SPF Policy" in result.output
+    assert "v=spf1 -all" in result.output
+    assert "DNS lookups" in result.output
 
 
 def test_domain_that_does_not_exist_exits_with_code_one() -> None:
@@ -128,7 +138,14 @@ def test_domain_that_does_not_exist_exits_with_code_one() -> None:
         error="gone.example does not exist in DNS (NXDOMAIN).",
     )
 
-    with patch("cli.commands._collect_dns", return_value=(missing, mx_set)):
+    spf = SPFResult(
+        domain="gone.example",
+        status=LookupStatus.NOT_FOUND,
+        error="gone.example does not exist in DNS (NXDOMAIN).",
+    )
+
+    checks = DomainChecks(record_sets=missing, mx_set=mx_set, spf=spf)
+    with patch("cli.commands._collect_dns", return_value=checks):
         result = runner.invoke(app, ["--quiet", "domain", "gone.example"])
 
     assert result.exit_code == 1
@@ -150,7 +167,14 @@ def test_domain_timeout_is_reported_without_failing_input() -> None:
         error="DNS query for MX acme-corp.org timed out after 2s.",
     )
 
-    with patch("cli.commands._collect_dns", return_value=(timed_out, mx_set)):
+    spf = SPFResult(
+        domain="acme-corp.org",
+        status=LookupStatus.TIMEOUT,
+        error="DNS query for TXT acme-corp.org timed out after 2s.",
+    )
+
+    checks = DomainChecks(record_sets=timed_out, mx_set=mx_set, spf=spf)
+    with patch("cli.commands._collect_dns", return_value=checks):
         result = runner.invoke(app, ["--quiet", "domain", "acme-corp.org"])
 
     assert result.exit_code == 0
