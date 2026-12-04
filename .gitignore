@@ -1,0 +1,38 @@
+# Python bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Packaging
+build/
+dist/
+*.egg-info/
+
+# Test and lint caches
+.pytest_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
+
+# Tool output (reports, scan databases, logs)
+output/*
+!output/.gitkeep
+*.db
+*.sqlite3
+logs/
+
+# Local environment / secrets — never commit these
+.env
+.env.*
+!.env.example
+
+# Editors and OS noise
+.idea/
+.vscode/
+.DS_Store

@@ -1,0 +1,18 @@
+# MailSentry runtime dependencies
+# Python 3.11+ required. Install with:  pip install -r requirements.txt
+
+# CLI framework and terminal UI
+typer>=0.12.0,<1.0.0
+rich>=13.7.0,<15.0.0
+
+# DNS record retrieval
+dnspython>=2.6.0,<3.0.0
+
+# RFC-aware email syntax and IDN validation (no network lookups are used)
+email-validator>=2.1.0,<3.0.0
+
+# Typed, validated data models
+pydantic>=2.6.0,<3.0.0
+
+# PDF report rendering
+reportlab>=4.1.0,<5.0.0
