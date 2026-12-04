@@ -21,12 +21,16 @@ from cli.display import (
     print_info,
     print_note,
     print_warning,
+    render_dns_records,
     render_domain_validation,
     render_email_validation,
+    render_mx_records,
 )
 from core import PROJECT_NAME, __version__
-from core.models import AppSettings
+from core.models import AppSettings, DNSRecordSet, LookupStatus, MXRecordSet
 from core.validator import validate_domain, validate_email_address
+from modules.dns_lookup import DNSResolver, collect_dns_records
+from modules.mx_checker import check_mx
 from utils.logger import configure_logging
 
 DEFAULT_TIMEOUT = 5.0
@@ -60,7 +64,7 @@ class MenuEntry:
 
 MENU_ENTRIES: tuple[MenuEntry, ...] = (
     MenuEntry(key="1", label="Check Email Address", available=True),
-    MenuEntry(key="2", label="Analyze Domain Security", available=False, target_phase="Phase 2-6"),
+    MenuEntry(key="2", label="Analyze Domain Security (DNS + MX)", available=True),
     MenuEntry(key="3", label="Bulk Analysis", available=False, target_phase="Phase 8"),
     MenuEntry(key="4", label="View Scan History", available=False, target_phase="Phase 8"),
     MenuEntry(key="5", label="Exit", available=True),
@@ -130,18 +134,12 @@ def check(
     ctx: typer.Context,
     email: str = typer.Argument(..., help="Email address to validate, e.g. security@example.com"),
 ) -> None:
-    """Validate an email address and extract its domain (offline, no DNS)."""
+    """Validate an email address, then inspect its domain's DNS and MX records."""
     settings = _settings(ctx)
     with error_boundary():
-        result = validate_email_address(email)
-        render_email_validation(result)
-        if not settings.quiet:
-            print_note(
-                "This run validated syntax only. DNS/MX, SPF, DKIM and DMARC analysis "
-                "is added in Phases 2-5."
-            )
+        valid = _analyze_email(settings, email)
 
-    if not result.is_valid:
+    if not valid:
         raise typer.Exit(code=EXIT_INVALID_INPUT)
 
 
@@ -152,19 +150,75 @@ def domain(
         ..., metavar="DOMAIN", help="Domain to validate, e.g. example.com"
     ),
 ) -> None:
-    """Validate and normalize a domain for analysis (offline, no DNS)."""
+    """Validate a domain and inspect its DNS and MX configuration."""
     settings = _settings(ctx)
     with error_boundary():
-        result = validate_domain(target)
-        render_domain_validation(result)
-        if not settings.quiet:
-            print_note(
-                "This run validated the domain only. DNS, MX, SPF, DKIM and DMARC "
-                "checks are added in Phases 2-5."
-            )
+        usable = _analyze_domain(settings, target)
 
-    if not result.is_valid:
+    if not usable:
         raise typer.Exit(code=EXIT_INVALID_INPUT)
+
+
+def _analyze_email(settings: AppSettings, raw: str) -> bool:
+    """Validate one address, render it and query its domain.
+
+    Returns:
+        ``True`` when the address is syntactically valid. DNS failures do not
+        change this result: an unreachable resolver does not make an address
+        malformed, and the DNS tables already say what could not be checked.
+    """
+    result = validate_email_address(raw)
+    render_email_validation(result)
+    if not result.is_valid or not result.domain:
+        return False
+
+    _render_dns_overview(settings, result.domain)
+    if not settings.quiet:
+        print_note("SPF, DKIM and DMARC analysis is added in Phases 3-5.")
+    return True
+
+
+def _analyze_domain(settings: AppSettings, target: str) -> bool:
+    """Validate one domain, render it and query DNS/MX.
+
+    Returns:
+        ``False`` when the domain is malformed or does not exist in DNS, so the
+        command can exit non-zero. A timeout is reported as incomplete results,
+        not as a nonexistent domain.
+    """
+    result = validate_domain(target)
+    render_domain_validation(result)
+    if not result.is_valid or not result.domain:
+        return False
+
+    missing = _render_dns_overview(settings, result.domain)
+    if not settings.quiet:
+        print_note("SPF, DKIM and DMARC checks are added in Phases 3-5.")
+    return not missing
+
+
+def _render_dns_overview(settings: AppSettings, domain: str) -> bool:
+    """Query and render DNS + MX for a domain.
+
+    Returns:
+        ``True`` when DNS definitively reports that the domain does not exist.
+    """
+    record_sets, mx_set = _collect_dns(settings, domain)
+    render_dns_records(record_sets)
+    render_mx_records(mx_set)
+
+    missing = any(record_set.status is LookupStatus.NOT_FOUND for record_set in record_sets)
+    if missing:
+        print_warning(f"{domain} does not exist in DNS, so it cannot receive mail.")
+    return missing
+
+
+def _collect_dns(
+    settings: AppSettings, domain: str
+) -> tuple[tuple[DNSRecordSet, ...], MXRecordSet]:
+    """One resolver, one pass: A/AAAA/TXT and MX for a domain."""
+    resolver = DNSResolver(settings)
+    return collect_dns_records(resolver, domain), check_mx(resolver, domain)
 
 
 def _settings(ctx: typer.Context) -> AppSettings:
@@ -195,6 +249,9 @@ def run_interactive_menu(settings: AppSettings) -> None:
             return
         if choice == "1":
             _menu_check_email(settings)
+            continue
+        if choice == "2":
+            _menu_analyze_domain(settings)
             continue
 
         entry = _find_entry(choice)
@@ -242,8 +299,20 @@ def _menu_check_email(settings: AppSettings) -> None:
         return
 
     with error_boundary():
-        result = validate_email_address(raw)
-        render_email_validation(result)
+        _analyze_email(settings, raw)
 
-    if result.is_valid:
-        print_note("Next step: run the same domain analysis from Phase 2 onwards.")
+
+def _menu_analyze_domain(settings: AppSettings) -> None:
+    """Prompt for a domain and analyze it inside the menu loop."""
+    try:
+        raw = console.input("Domain: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        console.print()
+        return
+
+    if not raw:
+        print_error("No domain provided.")
+        return
+
+    with error_boundary():
+        _analyze_domain(settings, raw)

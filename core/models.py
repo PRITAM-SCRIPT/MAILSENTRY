@@ -27,6 +27,28 @@ class CheckStatus(StrEnum):
     UNKNOWN = "UNKNOWN"
 
 
+class LookupStatus(StrEnum):
+    """Outcome of a single DNS lookup.
+
+    Kept separate from :class:`CheckStatus`: a lookup reports what the resolver
+    returned, while a security check reports what that means for mail security.
+    A missing AAAA record is ``NO_ANSWER`` here and would be ``INFO``, not
+    ``FAIL``, in a later assessment.
+
+    ``SKIPPED`` means the query was never sent because an earlier lookup for the
+    same name failed in a way that affects every record type (a timeout or a
+    dead resolver). It is deliberately not reported as a failure of that record
+    type, because nothing was learned about it.
+    """
+
+    OK = "OK"
+    NO_ANSWER = "NO_ANSWER"
+    NOT_FOUND = "NOT_FOUND"
+    TIMEOUT = "TIMEOUT"
+    ERROR = "ERROR"
+    SKIPPED = "SKIPPED"
+
+
 class AppSettings(BaseModel):
     """Global runtime settings coming from CLI options.
 
@@ -73,4 +95,48 @@ class DomainValidationResult(BaseModel):
     is_idn: bool = False
     label_count: int | None = None
     tld: str | None = None
+    error: str | None = None
+
+
+class DNSRecordSet(BaseModel):
+    """Records of one type for one name.
+
+    Failures are carried in ``status``/``error`` instead of being raised, so a
+    timed-out TXT query does not prevent the A and MX results from being shown.
+    ``records`` is a tuple because results are immutable value objects.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    record_type: str
+    name: str
+    status: LookupStatus
+    records: tuple[str, ...] = ()
+    error: str | None = None
+
+
+class MXRecord(BaseModel):
+    """One MX target with its preference and resolved addresses."""
+
+    model_config = ConfigDict(frozen=True)
+
+    host: str
+    priority: int = Field(ge=0, le=65535)
+    addresses: tuple[str, ...] = ()
+    error: str | None = None
+
+
+class MXRecordSet(BaseModel):
+    """Mail exchanger configuration of one domain.
+
+    ``null_mx`` marks an RFC 7505 null MX (a single ``0 .`` record), which is a
+    deliberate "this domain does not accept mail" statement, not a failure.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    domain: str
+    status: LookupStatus
+    records: tuple[MXRecord, ...] = ()
+    null_mx: bool = False
     error: str | None = None

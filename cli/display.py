@@ -9,7 +9,7 @@ report generators.
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 
 import typer
@@ -17,11 +17,28 @@ from rich.console import Console
 from rich.table import Table
 
 from core.exceptions import MailSentryError
-from core.models import CheckStatus, DomainValidationResult, EmailValidationResult
+from core.models import (
+    CheckStatus,
+    DNSRecordSet,
+    DomainValidationResult,
+    EmailValidationResult,
+    LookupStatus,
+    MXRecord,
+    MXRecordSet,
+)
 
 console = Console()
 
 _log = logging.getLogger("mailsentry.cli")
+
+LOOKUP_STYLES: dict[LookupStatus, str] = {
+    LookupStatus.OK: "bold green",
+    LookupStatus.NO_ANSWER: "yellow",
+    LookupStatus.NOT_FOUND: "bold red",
+    LookupStatus.TIMEOUT: "bold yellow",
+    LookupStatus.ERROR: "bold red",
+    LookupStatus.SKIPPED: "dim",
+}
 
 STATUS_STYLES: dict[CheckStatus, str] = {
     CheckStatus.PASS: "bold green",
@@ -157,3 +174,94 @@ def render_domain_validation(result: DomainValidationResult) -> None:
         ]
     )
     console.print(_result_table("Domain Validation", rows))
+
+
+def render_dns_records(record_sets: Sequence[DNSRecordSet]) -> None:
+    """Render the A/AAAA/TXT overview as a single table."""
+    if not record_sets:
+        return
+
+    table = Table(
+        title="DNS Records",
+        title_justify="left",
+        box=None,
+        pad_edge=False,
+        show_edge=False,
+    )
+    table.add_column("Type", style="bold", no_wrap=True)
+    table.add_column("Status", no_wrap=True)
+    table.add_column("Value", overflow="fold")
+    for record_set in record_sets:
+        table.add_row(
+            record_set.record_type,
+            f"[{LOOKUP_STYLES[record_set.status]}]{record_set.status.value}[/]",
+            _lookup_value(record_set),
+        )
+    console.print(table)
+
+
+def _lookup_value(record_set: DNSRecordSet) -> str:
+    """Turn one record set into the table's value cell."""
+    if record_set.status is LookupStatus.OK:
+        return ", ".join(record_set.records) if record_set.records else "-"
+    if record_set.status is LookupStatus.NO_ANSWER:
+        return f"[dim]no {record_set.record_type} record published[/dim]"
+    return f"[dim]{record_set.error or 'lookup failed'}[/dim]"
+
+
+def render_mx_records(mx_set: MXRecordSet) -> None:
+    """Render MX records, including null MX and unresolvable exchangers."""
+    if mx_set.status is not LookupStatus.OK:
+        rows = [
+            ("Domain", f"[bold]{mx_set.domain}[/bold]"),
+            ("Status", f"[{LOOKUP_STYLES[mx_set.status]}]{mx_set.status.value}[/]"),
+        ]
+        if mx_set.error:
+            rows.append(("Reason", mx_set.error))
+        if mx_set.status is LookupStatus.NO_ANSWER:
+            rows.append(
+                (
+                    "Note",
+                    "No MX records: mail would fall back to the A/AAAA record "
+                    "(RFC 5321), which is not recommended.",
+                )
+            )
+        console.print(_result_table("Mail Exchangers (MX)", rows))
+        return
+
+    table = Table(
+        title="Mail Exchangers (MX)",
+        title_justify="left",
+        box=None,
+        pad_edge=False,
+        show_edge=False,
+    )
+    table.add_column("Priority", justify="right", style="bold", no_wrap=True)
+    table.add_column("Host", overflow="fold")
+    table.add_column("Addresses", overflow="fold")
+    for record in mx_set.records:
+        if record.host == ".":
+            table.add_row(
+                str(record.priority),
+                "[dim]. (null MX)[/dim]",
+                "[dim]domain does not accept mail (RFC 7505)[/dim]",
+            )
+        else:
+            table.add_row(str(record.priority), record.host, _mx_addresses(record))
+    console.print(table)
+
+    if mx_set.null_mx and len(mx_set.records) > 1:
+        print_warning(
+            "A null MX must be the only MX record (RFC 7505); "
+            "this domain also publishes other exchangers."
+        )
+
+
+def _mx_addresses(record: MXRecord) -> str:
+    """Combine a mail host's addresses and any resolution problem."""
+    parts: list[str] = []
+    if record.addresses:
+        parts.append(", ".join(record.addresses))
+    if record.error:
+        parts.append(f"[red]{record.error}[/red]")
+    return " | ".join(parts) if parts else "[dim]no address[/dim]"

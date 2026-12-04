@@ -1,15 +1,52 @@
 """CLI tests using Typer's test runner.
 
-The CLI is exercised exactly as a user would call it, with no network access.
+The CLI is exercised as a user would call it. DNS is stubbed at the
+``cli.commands._collect_dns`` seam so these tests stay offline and deterministic;
+the real resolver behaviour is covered by ``tests/test_dns.py`` and
+``tests/test_mx.py``.
 """
 
 from __future__ import annotations
 
+from unittest.mock import MagicMock, patch
+
 from typer.testing import CliRunner
 
 from cli.commands import app
+from core.models import DNSRecordSet, LookupStatus, MXRecord, MXRecordSet
 
 runner = CliRunner()
+
+
+def _offline_dns() -> tuple[tuple[DNSRecordSet, ...], MXRecordSet]:
+    """Fixed DNS data used instead of a live lookup."""
+    record_sets = (
+        DNSRecordSet(
+            record_type="A",
+            name="acme-corp.org",
+            status=LookupStatus.OK,
+            records=("192.0.2.10",),
+        ),
+        DNSRecordSet(record_type="AAAA", name="acme-corp.org", status=LookupStatus.NO_ANSWER),
+        DNSRecordSet(
+            record_type="TXT",
+            name="acme-corp.org",
+            status=LookupStatus.OK,
+            records=("v=spf1 -all",),
+        ),
+    )
+    mx_set = MXRecordSet(
+        domain="acme-corp.org",
+        status=LookupStatus.OK,
+        records=(MXRecord(host="mx.acme-corp.org", priority=10, addresses=("192.0.2.25",)),),
+    )
+    return record_sets, mx_set
+
+
+def _run(args: list[str], input: str | None = None):
+    """Invoke the CLI with DNS stubbed out."""
+    with patch("cli.commands._collect_dns", return_value=_offline_dns()):
+        return runner.invoke(app, args, input=input)
 
 
 def test_help_lists_commands_and_global_options() -> None:
@@ -30,24 +67,28 @@ def test_version_prints_project_version() -> None:
     assert "MailSentry 0.1.0" in result.output
 
 
-def test_check_valid_email_shows_domain_and_pass() -> None:
-    result = runner.invoke(app, ["check", "security@ACME-Corp.ORG"])
+def test_check_valid_email_shows_domain_dns_and_pass() -> None:
+    result = _run(["check", "security@ACME-Corp.ORG"])
 
     assert result.exit_code == 0
     assert "acme-corp.org" in result.output
     assert "VALID" in result.output
     assert "Email Security Assessment Tool" in result.output
+    assert "DNS Records" in result.output
+    assert "192.0.2.10" in result.output
 
 
-def test_check_invalid_email_exits_with_code_one() -> None:
-    result = runner.invoke(app, ["check", "not-an-email"])
+def test_check_invalid_email_exits_with_code_one_without_dns() -> None:
+    with patch("cli.commands._collect_dns", MagicMock()) as collect:
+        result = runner.invoke(app, ["check", "not-an-email"])
 
     assert result.exit_code == 1
     assert "INVALID" in result.output
+    collect.assert_not_called()
 
 
 def test_check_quiet_hides_banner() -> None:
-    result = runner.invoke(app, ["--quiet", "check", "security@acme-corp.org"])
+    result = _run(["--quiet", "check", "security@acme-corp.org"])
 
     assert result.exit_code == 0
     assert "Email Security Assessment Tool" not in result.output
@@ -55,11 +96,65 @@ def test_check_quiet_hides_banner() -> None:
 
 
 def test_domain_normalizes_input() -> None:
-    result = runner.invoke(app, ["domain", "ACME-Corp.ORG"])
+    result = _run(["domain", "ACME-Corp.ORG"])
 
     assert result.exit_code == 0
     assert "acme-corp.org" in result.output
     assert "VALID" in result.output
+
+
+def test_domain_renders_dns_and_mx_tables() -> None:
+    result = _run(["--quiet", "domain", "acme-corp.org"])
+
+    assert result.exit_code == 0
+    assert "DNS Records" in result.output
+    assert "Mail Exchangers (MX)" in result.output
+    assert "mx.acme-corp.org" in result.output
+    assert "192.0.2.25" in result.output
+
+
+def test_domain_that_does_not_exist_exits_with_code_one() -> None:
+    missing = (
+        DNSRecordSet(
+            record_type="A",
+            name="gone.example",
+            status=LookupStatus.NOT_FOUND,
+            error="gone.example does not exist in DNS (NXDOMAIN).",
+        ),
+    )
+    mx_set = MXRecordSet(
+        domain="gone.example",
+        status=LookupStatus.NOT_FOUND,
+        error="gone.example does not exist in DNS (NXDOMAIN).",
+    )
+
+    with patch("cli.commands._collect_dns", return_value=(missing, mx_set)):
+        result = runner.invoke(app, ["--quiet", "domain", "gone.example"])
+
+    assert result.exit_code == 1
+    assert "does not exist in DNS" in result.output
+
+
+def test_domain_timeout_is_reported_without_failing_input() -> None:
+    timed_out = (
+        DNSRecordSet(
+            record_type="A",
+            name="acme-corp.org",
+            status=LookupStatus.TIMEOUT,
+            error="DNS query for A acme-corp.org timed out after 2s.",
+        ),
+    )
+    mx_set = MXRecordSet(
+        domain="acme-corp.org",
+        status=LookupStatus.TIMEOUT,
+        error="DNS query for MX acme-corp.org timed out after 2s.",
+    )
+
+    with patch("cli.commands._collect_dns", return_value=(timed_out, mx_set)):
+        result = runner.invoke(app, ["--quiet", "domain", "acme-corp.org"])
+
+    assert result.exit_code == 0
+    assert "TIMEOUT" in result.output
 
 
 def test_domain_invalid_input_exits_with_code_one() -> None:
@@ -90,15 +185,23 @@ def test_interactive_menu_exits_on_choice_five() -> None:
 
 
 def test_interactive_menu_validates_email() -> None:
-    result = runner.invoke(app, [], input="1\nsecurity@acme-corp.org\n5\n")
+    result = _run([], input="1\nsecurity@acme-corp.org\n5\n")
 
     assert result.exit_code == 0
     assert "acme-corp.org" in result.output
     assert "VALID" in result.output
 
 
+def test_interactive_menu_analyzes_domain() -> None:
+    result = _run(["--quiet"], input="2\nacme-corp.org\n5\n")
+
+    assert result.exit_code == 0
+    assert "Mail Exchangers (MX)" in result.output
+    assert "mx.acme-corp.org" in result.output
+
+
 def test_interactive_menu_reports_unavailable_options() -> None:
-    result = runner.invoke(app, [], input="2\n5\n")
+    result = runner.invoke(app, [], input="3\n5\n")
 
     assert result.exit_code == 0
     assert "not available yet" in result.output
