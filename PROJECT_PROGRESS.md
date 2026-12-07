@@ -56,7 +56,11 @@ avoided (none currently).
 **Phase 1 — Foundation: COMPLETE.**
 **Phase 2 — DNS and MX: COMPLETE (2026-12-04).**
 **Phase 3 — SPF: COMPLETE (2026-12-04).**
-**Phase 4 — DKIM: NEXT (not started).**
+**Phase 4 — DKIM: COMPLETE (2026-12-07).**
+**Phase 5 — DMARC: COMPLETE (2026-12-07).**
+**Phase 6 — Analyzer, scoring and recommendations: NEXT (not started).**
+
+Phase progress: `▰▰▰▰▰▱▱▱▱▱` 5 / 10 (50%)
 
 ## 4. Completed Work
 
@@ -135,6 +139,92 @@ Phase 3 deliverables:
 4. Tests: `tests/test_spf.py` (36 tests) with mocked TXT lookups;
    `tests/test_cli.py` updated for the `DomainChecks` seam and SPF rendering.
 
+Phase 4 deliverables:
+
+1. New models in `core/models.py`: `DKIMSelectorResult` (selector, query name,
+   DNS `status`, raw `record`, ordered `tags`, `key_type`, `key_bits`,
+   `revoked`, `errors`, `warnings`, `error`, plus `is_usable` and `tag()`), and
+   `DKIMResult` (requested `selectors`, per-selector `results`, truncation
+   `error`, plus `confirmed` / `not_confirmed`). Added
+   `DKIM_SUPPORTED_KEY_TYPES = {rsa, ed25519}`.
+2. `modules/dkim_checker.py`: `check_dkim(resolver, domain, selectors)` queries
+   `<selector>._domainkey.<domain>` through `DNSResolver.resolve_txt` (never
+   imports dnspython), validates the selector label before querying, and
+   reports a missing selector (`NO_ANSWER`/`NXDOMAIN`) as NOT_CONFIRMED in the
+   UI - never "DKIM disabled". Parses the `v/k/h/p/s/t/n` tag list with
+   duplicate and malformed-tag detection, validates `p=` as base64 and decodes
+   the key: DER modulus size for RSA (SubjectPublicKeyInfo, with a PKCS#1
+   fallback) and a 32-byte check for ed25519. A revoked key (`p=` empty) is
+   flagged separately from a broken record. Warns on SHA-1 in `h=`, `t=y`,
+   `s=` without email, unknown tags, a missing `v=DKIM1`, an out-of-order
+   version tag and RSA keys below 2048 bits; rejects keys below 1024 bits.
+   Selectors are deduplicated before querying and capped at
+   `MAX_SELECTORS = 20` per assessment (truncation reported, never silent).
+3. `cli.display.render_dkim` renders one row per selector (verdict, decoded
+   key type and size, query name), prints per-selector errors/warnings, and
+   states that NOT_CONFIRMED does not mean "disabled" and that MailSentry does
+   not verify signatures.
+4. CLI: `check` and `domain` accept `--selectors google,selector1` (duplicates
+   are removed, an empty value is a usage error); `DomainChecks` carries an
+   optional `dkim` field; `_collect_dns` always builds a `DKIMResult`, so no
+   selectors prints a "NOT TESTED" panel explaining why. Menu option 2 label
+   now includes DKIM.
+5. Tests: `tests/test_dkim.py` (26 tests) with mocked TXT lookups and real
+   DER-encoded RSA fixtures; `tests/test_cli.py` extended for the DKIM table,
+   selector forwarding/deduplication, the empty-value usage error, the "not
+   tested" panel and the offline `DomainChecks` stub.
+6. Live read-only checks: `github.com --selectors google` -> CONFIRMED
+   `rsa (2048-bit)` through a SendGrid CNAME; `google.com` selectors `google`
+   and `selector1` -> NOT_CONFIRMED (neither name resolves any more);
+   `example.com --selectors google` -> REVOKED (`v=DKIM1; p=`), exercising the
+   empty-key path. These runs found one display bug, recorded under section 8.
+
+Phase 5 deliverables:
+
+1. New models in `core/models.py`: `DMARCResult` (DNS `status`, single/duplicate
+   `records`, parsed `tags`, `policy`, `subdomain_policy`, `pct`, `rua`, `ruf`,
+   `adkim`, `aspf`, `fo`, `rf`, `ri`, errors/warnings, DNS `error`; plus
+   `record`, `effective_subdomain_policy`, `effective_pct`, `is_valid` and
+   `tag()`) and the constants `DMARC_POLICIES`, `DMARC_ALIGNMENT_MODES`,
+   `DMARC_FAILURE_OPTIONS`, `DMARC_REPORT_FORMATS`.
+2. `modules/dmarc_checker.py`: `check_dmarc(resolver, domain)` queries
+   `_dmarc.<domain>` TXT through `DNSResolver.resolve_txt` (never imports
+   dnspython). A missing record is `NO_ANSWER`/`NOT_FOUND`, a finding rather
+   than a tool error. Records carrying a `v=DMARCn` tag are selected; more than
+   one record is an error because receivers ignore DMARC in that state. The
+   version must come first and be `DMARC1` (case-insensitive, whitespace
+   tolerated). Parses and validates `p`, `sp`, `pct`, `rua`, `ruf`, `adkim`,
+   `aspf`, `fo`, `rf`, `ri`: policy values, the 0-100 percentage, relaxed/strict
+   alignment, `mailto:` report URIs, colon-separated failure options and report
+   formats, and a positive report interval. Unknown tags are ignored with a
+   warning; malformed chunks and duplicate tags are errors. The effective
+   subdomain policy falls back from `sp` to `p` (RFC 7489), and `pct` falls back
+   to 100. Warnings cover `p=none` (explicitly noting it can be a deliberate
+   monitoring step), `pct` below 100, a missing `rua`, and `sp=none` bypassing a
+   stronger parent policy. Nothing is fetched or mailed; record parsing is
+   capped at 4096 characters.
+3. `cli.display.render_dmarc` renders the verdict, record, policy, effective
+   subdomain policy (showing whether it came from `sp` or `p`), `pct`, report
+   URIs, alignment with RFC defaults made explicit, `fo`/`rf`/`ri`, then the
+   errors/warnings and a read-only note.
+4. CLI: `DomainChecks.dmarc`; `_collect_dns` always runs exactly one
+   `check_dmarc` after DNS/MX/SPF/DKIM; `check` and `domain` render DMARC after
+   DKIM; menu option 2 includes DMARC; the temporary "DMARC analysis is added
+   in Phase 5" notes are removed.
+5. Tests: `tests/test_dmarc.py` (49 tests) with mocked TXT lookups covering
+   every parsed tag, percentage bounds, alignment values, report URIs and
+   formats, `sp` fallback, duplicate records, version position and unsupported
+   versions, malformed/duplicate tags, NXDOMAIN, timeout, resolver error and the
+   no-record path; `tests/test_cli.py` extended (26 tests) for DMARC rendering,
+   the missing-record finding, the `p=none` warning, `check` rendering and the
+   menu label.
+6. Live read-only checks: `google.com` `p=reject` with `rua`; `github.com`
+   `p=quarantine`, `sp=reject`, `pct=100`, `rua`/`ruf`/`fo=1`; `iana.org`
+   `p=none` (monitoring warning); `example.com` and `example.org` `p=reject`,
+   `sp=reject`, strict alignment, no `rua` (warning); `neverssl.com`
+   `NO_ANSWER`; a nonexistent domain also shows DMARC `NOT_FOUND`. No Phase 5
+   bugs were found.
+
 Files created in Phase 1:
 
 - `mailsentry.py`
@@ -164,6 +254,23 @@ Files created/modified in Phase 3:
 - `cli/commands.py` (`DomainChecks`, SPF collection/rendering, menu label, notes)
 - `tests/test_cli.py` (offline `DomainChecks` stub, SPF assertions)
 
+Files created/modified in Phase 4:
+
+- `modules/dkim_checker.py`, `tests/test_dkim.py` (new)
+- `core/models.py` (DKIM models + supported key-type constant)
+- `cli/display.py` (`render_dkim`, verdict and key cells)
+- `cli/commands.py` (`--selectors`, `DomainChecks.dkim`, `_collect_dns`, menu label)
+- `tests/test_cli.py` (DKIM rendering and selector-option tests)
+
+Files created/modified in Phase 5:
+
+- `modules/dmarc_checker.py`, `tests/test_dmarc.py` (new)
+- `core/models.py` (DMARC model + policy/alignment/option constants)
+- `cli/display.py` (`render_dmarc`)
+- `cli/commands.py` (`DomainChecks.dmarc`, DMARC collection/rendering, menu
+  label, stale Phase 5 notes removed)
+- `tests/test_cli.py` (DMARC rendering/finding/warning tests)
+
 ## 5. Current File Structure
 
 ```
@@ -191,7 +298,9 @@ MAILSENTRY/
 │   ├── __init__.py
 │   ├── dns_lookup.py
 │   ├── mx_checker.py
-│   └── spf_checker.py
+│   ├── spf_checker.py
+│   ├── dkim_checker.py
+│   └── dmarc_checker.py
 ├── reports/
 │   └── __init__.py
 ├── storage/
@@ -204,7 +313,9 @@ MAILSENTRY/
 │   ├── test_cli.py
 │   ├── test_dns.py
 │   ├── test_mx.py
-│   └── test_spf.py
+│   ├── test_spf.py
+│   ├── test_dkim.py
+│   └── test_dmarc.py
 ├── output/
 │   └── .gitkeep
 └── docs/
@@ -213,9 +324,9 @@ MAILSENTRY/
 
 Not created yet (deliberate, no placeholder modules): `core/analyzer.py`,
 `core/scoring.py`, `core/recommendations.py`, `core/runner.py`,
-`modules/dkim_checker.py`, `modules/dmarc_checker.py`,
-`reports/pdf_report.py`, `reports/json_report.py`, `reports/csv_report.py`,
-`storage/database.py`, `utils/helpers.py`, `docs/scoring_methodology.md`.
+`reports/pdf_report.py`, `reports/json_report.py`,
+`reports/csv_report.py`, `storage/database.py`, `utils/helpers.py`,
+`docs/scoring_methodology.md`.
 
 ## 6. Implemented Features
 
@@ -223,40 +334,52 @@ Not created yet (deliberate, no placeholder modules): `core/analyzer.py`,
 | --- | --- |
 | `mailsentry.py` | Entry point; calls `cli.commands.app()`. Works as `python mailsentry.py`. |
 | `cli.banner` | Builds a cyan Rich panel with ASCII art, tagline, version and author. |
-| `cli.display` | `console`, message helpers, status colour mapping, `render_email_validation`, `render_domain_validation`, `render_dns_records` (A/AAAA/TXT table with per-type status), `render_mx_records` (priority, host, addresses; null MX and RFC 7505 warning), `render_spf` (validity, record, mechanisms, effective `all`, lookup usage, errors/warnings), `error_boundary` (MailSentryError → exit 1, KeyboardInterrupt → 130, unexpected → logged + exit 1). |
-| `cli.commands` | Typer app; global options `--version/-V`, `--timeout/-t` (1–60 s), `--quiet/-q`, `--verbose/-v`, `--help`; commands `check EMAIL` (syntax + DNS/MX/SPF) and `domain DOMAIN` (validation + DNS/MX/SPF); `DomainChecks` dataclass and `_collect_dns` perform one resolver pass and reuse the TXT set for SPF; interactive menu with 5 entries where options 1 and 2 are live and unimplemented entries state their target phase and refuse politely. `domain` exits 1 on NXDOMAIN, 0 on timeout (reported as incomplete). |
-| `core.models` | `CheckStatus` (StrEnum: PASS/WARNING/FAIL/INFO/UNKNOWN), `LookupStatus` (OK/NO_ANSWER/NOT_FOUND/TIMEOUT/ERROR/SKIPPED), `AppSettings` (frozen), `EmailValidationResult`, `DomainValidationResult`, `DNSRecordSet`, `MXRecord`, `MXRecordSet`, `SPFMechanism`, `SPFResult`, and `SPF_LOOKUP_LIMIT = 10`. |
+| `cli.display` | `console`, message helpers, status colour mapping, `render_email_validation`, `render_domain_validation`, `render_dns_records` (A/AAAA/TXT table with per-type status), `render_mx_records` (priority, host, addresses; null MX and RFC 7505 warning), `render_spf` (validity, record, mechanisms, effective `all`, lookup usage, errors/warnings), `render_dkim` (one row per selector with verdict, decoded key size and query name; prints per-selector findings and explains NOT_CONFIRMED), `render_dmarc` (verdict, record, effective policy and subdomain policy, pct, report URIs, alignment with defaults made explicit, fo/rf/ri, findings and a read-only note), `error_boundary` (MailSentryError → exit 1, KeyboardInterrupt → 130, unexpected → logged + exit 1). |
+| `cli.commands` | Typer app; global options `--version/-V`, `--timeout/-t` (1–60 s), `--quiet/-q`, `--verbose/-v`, `--help`; commands `check EMAIL` (syntax + DNS/MX/SPF/DKIM/DMARC) and `domain DOMAIN` (validation + DNS/MX/SPF/DKIM/DMARC), both with `--selectors google,selector1`; `DomainChecks` dataclass and `_collect_dns` perform one resolver pass, reuse the TXT set for SPF and always query `_dmarc.<domain>` once; interactive menu with 5 entries where options 1 and 2 are live and unimplemented entries state their target phase and refuse politely. `domain` exits 1 on NXDOMAIN, 0 on timeout (reported as incomplete). |
+| `core.models` | `CheckStatus` (StrEnum: PASS/WARNING/FAIL/INFO/UNKNOWN), `LookupStatus` (OK/NO_ANSWER/NOT_FOUND/TIMEOUT/ERROR/SKIPPED), `AppSettings` (frozen), `EmailValidationResult`, `DomainValidationResult`, `DNSRecordSet`, `MXRecord`, `MXRecordSet`, `SPFMechanism`, `SPFResult`, `DKIMSelectorResult`, `DKIMResult`, `DMARCResult`, `SPF_LOOKUP_LIMIT = 10`, `DKIM_SUPPORTED_KEY_TYPES`, `DMARC_POLICIES`, `DMARC_ALIGNMENT_MODES`, `DMARC_FAILURE_OPTIONS`, `DMARC_REPORT_FORMATS`. |
 | `core.validator` | `normalize_domain` (lowercase, trailing dot, IDN→punycode + Unicode form, label rules, ≥2 labels, rejects IP literals, length limits), `validate_email_address` (offline via email-validator with `check_deliverability=False`), `validate_domain`. Returns result objects, does not raise for bad user input. |
 | `core.exceptions` | `MailSentryError`, `InputValidationError`, `ConfigurationError`, `DNSLookupError` (+ subclasses `DNSTimeoutError`, `NXDomainError`, `NoAnswerError`). |
 | `modules.dns_lookup` | `DNSResolver` over `dns.resolver.Resolver`, using `AppSettings.timeout` for both `timeout` and `lifetime`; `resolve_a/aaaa/txt/mx`; dnspython errors mapped to typed exceptions; TXT character-strings joined and decoded with `errors="replace"`; answers capped at `MAX_RECORDS = 100`. `collect_dns_records` returns one `DNSRecordSet` per type, keeps per-type failures in the result, stops after NXDOMAIN/timeout/resolver error and marks the rest `SKIPPED`. |
 | `modules.mx_checker` | `check_mx` sorts by (priority, host), flags RFC 7505 null MX, reports a domain without MX as `NO_ANSWER`, resolves A/AAAA for each exchanger (partial failures kept as a per-record error), and supports `resolve_hosts=False`. No scoring: meaning is Phase 6. |
 | `modules.spf_checker` | `check_spf` selects `v=spf1` TXT records (case-insensitive, boundary-checked), reports a missing record (`NO_ANSWER`) or several records as permerror, parses mechanisms/modifiers into `SPFMechanism` (qualifier defaults to `+`, `a`/`mx`/`ptr` prefix lengths, `ip4`/`ip6` validated with `ipaddress`, RFC 7208 macros accepted as syntax), and enforces the lookup budget of 10 while following `include` and `redirect` with cycle detection. Reports the effective `all` qualifier, and warns on `+all`/`?all`/`~all`, missing `all`, unreachable terms after `all`, duplicate `all` and deprecated `ptr`. |
+| `modules.dkim_checker` | `check_dkim` queries `<selector>._domainkey.<domain>` TXT for user-supplied selectors only (no enumeration), validates selector labels, deduplicates and caps them at 20, and reports each result separately so one broken selector cannot hide the rest. Parses `v/k/h/p/s/t/n` tags with duplicate/malformed detection; validates and decodes `p=` (DER modulus size for RSA, 32-byte check for ed25519); distinguishes a revoked key (`p=` empty) from a malformed one; warns on SHA-1, `t=y`, non-email `s=`, unknown tags, missing/out-of-order `v=DKIM1` and RSA keys below 2048 bits; rejects keys below 1024 bits. Missing selectors are `NO_ANSWER`/`NOT_FOUND`, never a DKIM-disabled verdict. No signature verification. |
+| `modules.dmarc_checker` | `check_dmarc` queries `_dmarc.<domain>` TXT (one extra query, because it is a different owner name) and reports a missing record as `NO_ANSWER`/`NOT_FOUND` with the explanation that receivers then have no handling instructions. Selects records carrying a `v=DMARCn` tag, rejects multiple records, and requires `v=DMARC1` as the first tag. Parses/validates `p`, `sp`, `pct`, `rua`, `ruf`, `adkim`, `aspf`, `fo`, `rf`, `ri`, validates report URIs as `mailto:`, ignores unknown tags with a warning, reports the effective subdomain policy (`sp` falling back to `p`) and the effective `pct` (default 100). Warns on `p=none` (monitoring can be deliberate), `pct<100`, missing `rua` and `sp=none` weakening enforcement. Never sends mail or fetches reports. |
 | `utils.logger` | `configure_logging(verbose, quiet)` (idempotent handler setup, Rich stderr, DEBUG with timestamps), `get_logger(name)` returning `mailsentry.<name>`. |
 
 CLI behaviour verified by running it, not only by tests:
 
 - `--version` → `MailSentry 0.1.0`
-- `check security@example.com` → banner + validation table + DNS Records, Mail Exchangers and SPF Policy tables, plus a note that DKIM/DMARC arrive in Phases 4-5
+- `check security@example.com` → banner + validation table + DNS Records, Mail Exchangers, SPF Policy, DKIM Selectors and DMARC Policy tables (DKIM is NOT TESTED without selectors)
 - `check bad-email` → `INVALID` with reason, exit code 1, no DNS query
-- `domain example.com` → validation + DNS/MX/SPF tables; NXDOMAIN input exits 1; timeout prints `TIMEOUT` and exits 0
+- `domain example.com` → validation + DNS/MX/SPF/DKIM/DMARC tables; NXDOMAIN input exits 1; timeout prints `TIMEOUT` and exits 0
+- `domain example.org --selectors "bad selector"` → DKIM `SKIPPED` with a selector-label error and no query sent
 - live `domain google.com` → `v=spf1 include:_spf.google.com ~all`, `~all (softfail)` warning, 1/10 lookups; `domain github.com` → 10/10 lookups (at the RFC limit) and valid; `domain iana.org` → `redirect=icann.org`, effective `-all` reported instead of a false "no all mechanism"
 - interactive menu → option 1 validates an address, option 2 analyzes a domain, options 3/4 state their phase, option 5 exits
 - `--quiet` suppresses the banner
+- live `domain github.com --selectors google` → DKIM `CONFIRMED`, `rsa (2048-bit)` (key served through a SendGrid CNAME)
+- live `domain google.com --selectors google,selector1` → both `NOT_CONFIRMED`
+- live `domain example.com --selectors google` → `REVOKED` (`v=DKIM1; p=`)
+- live `domain example.com` without `--selectors` → `DKIM Selectors ... NOT TESTED` with the explanation
+- live `domain google.com --selectors google` → DMARC `VALID`, `p=reject`, `rua` shown
+- live `domain github.com` → DMARC `VALID`, `p=quarantine`, `sp=reject`, `pct=100`, `ruf` and `fo=1`
+- live `domain iana.org` → DMARC `VALID`, `p=none` with the monitoring-only warning
+- live `domain example.com` / `example.org` → DMARC `VALID`, `p=reject`, strict alignment, no-`rua` warning
+- live `domain neverssl.com` → DMARC `NO_ANSWER` with the "No DMARC record" finding
 
 ## 7. Testing Status
 
-Executed on 2026-12-04 (last run, after Phase 3):
+Executed on 2026-12-07 (last run, after Phase 5):
 
 ```
 $ .venv/bin/python -m pytest -q
-124 passed in 0.58s
+208 passed in 0.68s
 ```
 
 | Metric | Value |
 | --- | --- |
-| Tests written | 124 |
-| Tests executed | 124 |
-| Tests passed | 124 |
+| Tests written | 208 |
+| Tests executed | 208 |
+| Tests passed | 208 |
 | Tests failed | 0 |
 | Skipped | 0 |
 | Network required | none (DNS is mocked everywhere) |
@@ -264,24 +387,36 @@ $ .venv/bin/python -m pytest -q
 Coverage of Phase 1–3 scope:
 
 - `tests/test_validator.py` (40 tests) — valid/invalid email addresses, part extraction, IDN→punycode, lowercase normalization, malformed input (empty, `@domain`, `user@`, double `@`, spaces, single-label, leading hyphen, empty label, IP address, over-length), `normalize_domain` (trailing dot, whitespace, IDN, invalid labels, numeric TLD, 64-char label, >253 chars), `validate_domain` fields (labels, TLD, IDN flag).
-- `tests/test_cli.py` (17 tests) — `--help`, `--version`, `check` valid/invalid/quiet, DNS and MX tables rendered, NXDOMAIN exits 1, timeout exits 0, `domain` normalization/invalid, mutually exclusive `--quiet --verbose`, bounded `--timeout`, interactive menu exit/validation/domain analysis/unavailable option/invalid choice.
+- `tests/test_cli.py` (26 tests) — `--help`, `--version`, `check` valid/invalid/quiet, DNS/MX/SPF/DKIM/DMARC tables rendered, NXDOMAIN exits 1, timeout exits 0, `domain` normalization/invalid, mutually exclusive `--quiet --verbose`, bounded `--timeout`, interactive menu exit/validation/domain analysis/unavailable option/invalid choice/label, selector forwarding/deduplication, empty `--selectors` as a usage error, the "not tested" DKIM panel, DMARC rendering on both commands, the missing-record finding and the `p=none` warning.
 - `tests/test_dns.py` (21 tests) — timeout propagation to the backend resolver, A/AAAA parsing, TXT multi-string joining and undecodable-byte replacement, record cap, MX parsing (including null MX), translation of NXDOMAIN / NoAnswer / Timeout / LifetimeTimeout / NoNameservers / generic DNSException, unsupported type rejection, and `collect_dns_records` success, missing type, NXDOMAIN, timeout with `SKIPPED`, and generic error paths.
 - `tests/test_mx.py` (10 tests) — priority/host ordering, exchanger address enrichment, null MX (alone and mixed), missing MX as `NO_ANSWER`, NXDOMAIN, timeout, generic error, unresolvable exchanger kept with error, partial A/AAAA failure, `resolve_hosts=False`.
 - `tests/test_spf.py` (36 tests) — record selection from mixed TXT values, mechanism/qualifier parsing (default `+`, `ip4`/`ip6` address and prefix, macros in `exists`), duplicate SPF records, missing SPF (`NO_ANSWER`), NXDOMAIN, timeout, prefetched-vs-live TXT sets, `+all`/`?all`/`~all` warnings, `-all` producing none, missing `all`, terms after `all`, duplicate `all`, deprecated `ptr`, eight malformed-record cases, the `MAX_TERMS` cap, exactly-10 vs 11 lookups, include/redirect counting, include expansion and permerror when an include has no record, inconclusive include timeout, loop detection, redirect-provided `all`, and a 50-deep chain proving queries stop inside the budget.
+- `tests/test_dkim.py` (26 tests) — valid RSA record (real DER fixture, 2048-bit), missing selector as NOT_CONFIRMED, NXDOMAIN, TXT without a key record, revoked `p=`, timeout, generic resolver error, invalid selector rejected without a query, duplicate-selector deduplication, the selector cap, no-selectors "not tested", multiple key records, ed25519 size and length rejection, seven malformed-record cases, missing/out-of-order `v=DKIM1`, SHA-1 warning, 1024-bit warning vs 512-bit rejection, and `t=y`/unknown-tag warnings.
+- `tests/test_dmarc.py` (49 tests) — a full valid reject policy with every tag, missing record, NXDOMAIN, empty/dirrelevant TXT, timeout, resolver error, `p=none`/`quarantine`/`reject`, `sp` fallback and explicit `sp`, invalid/weak `sp`, missing/invalid `p`, `pct` bounds and default, `pct<100` warning, multiple `mailto:` URIs, non-mailto/empty `rua`, `ruf`, alignment values, `fo`/`rf`/`ri` validation, unknown tags, missing `rua`, duplicate records, `v` position and unsupported version, case-insensitivity, whitespace tolerance, malformed and duplicate tags, and a record without `v=` not being treated as DMARC.
 
-Lint: `ruff check .` → "All checks passed". Format: `ruff format` applied (3 files reformatted), re-check clean.
+Lint: `ruff check .` → "All checks passed". Format: `ruff format --check .` →
+28 files already formatted (the two new files were formatted once with Ruff).
 
 Live checks (real DNS, run manually, not part of the unit suite): `google.com`
 (1/10 lookups, `~all`), `github.com` (10/10 lookups, exactly at the limit),
-`iana.org` (redirect ending in `-all`), `example.com` (0 lookups, `-all`). These
-runs found and fixed two bugs, recorded under section 8.
+`iana.org` (redirect ending in `-all`), `example.com` (0 lookups, `-all`).
+DKIM checks: `github.com --selectors google` → CONFIRMED `rsa (2048-bit)` via a
+SendGrid CNAME; `google.com --selectors google,selector1` → both NOT_CONFIRMED;
+`example.com --selectors google` → REVOKED. These runs found and fixed the bugs
+recorded under section 8.
+DMARC checks: `google.com` → `p=reject`; `github.com` → `p=quarantine`,
+`sp=reject`, `pct=100`, `rua`/`ruf`/`fo=1`; `iana.org` → `p=none` with the
+monitoring warning; `example.com`/`example.org` → `p=reject`, strict alignment,
+no `rua`; `neverssl.com` → `NO_ANSWER`. A nonexistent domain shows DMARC
+`NOT_FOUND` alongside the other checks.
 
 Bug found and fixed during Phase 1 testing (recorded because it changed behaviour):
 the email path passed only `validated.ascii_domain` into `normalize_domain`, so
 `unicode_domain` came back as punycode. Fixed by passing `validated.domain` (the
 Unicode form) and letting `normalize_domain` derive the ASCII form.
 
-Not yet run: `pytest --cov` coverage report; no tests exist yet for DKIM/DMARC/scoring/reports/database.
+Not yet run: `pytest --cov` coverage report; no tests exist yet for
+scoring/reports/database.
 
 ## 8. Known Bugs and Issues
 
@@ -297,6 +432,14 @@ Bugs found and fixed during Phase 3 (recorded because they changed behaviour):
    the redirect target supplies the ending. `all_qualifier` is now the
    effective qualifier followed through the redirect chain. Found by a live
    `iana.org` run (`v=spf1 redirect=icann.org`).
+
+Bugs found and fixed during Phase 4 (recorded because they changed behaviour):
+
+1. The DKIM key column showed `rsa` for a revoked record (`v=DKIM1; p=`),
+   although no key was decoded: the `k=` default is RSA, so the type was known
+   but the key was not. The column now shows a key type and size only when a
+   key was actually decoded. Found by a live `example.com --selectors google`
+   run.
 
 Known limitations (by design, to be resolved in later phases):
 
@@ -320,8 +463,9 @@ Known limitations (by design, to be resolved in later phases):
    as failures. If a future phase wants per-type retries, that belongs in the
    runner, not here.
 9. TXT values are returned raw by the DNS layer; SPF parsing and lookup-limit
-   accounting live in `modules/spf_checker.py`. DKIM/DMARC parsing is Phase 4-5
-   work.
+   accounting live in `modules/spf_checker.py`, DKIM parsing in
+   `modules/dkim_checker.py`. DMARC parsing lives in
+   `modules/dmarc_checker.py`.
 10. SPF macros (`%{i}`, `%{d}`, ...) are validated as syntax but never expanded:
     expanding them needs per-message context (`%{i}` is the sender IP), which a
     domain-only assessment does not have. `exists:` with macros is therefore
@@ -334,6 +478,33 @@ Known limitations (by design, to be resolved in later phases):
     checked for the 10-lookup limit across *multiple* policies (that cannot
     happen: multiple records are already a permerror). No scoring, no
     recommendations: those are Phase 6.
+13. DKIM is checked only for selectors the user supplies. There is no selector
+    discovery and no attempt to guess common names: NOT_CONFIRMED is the
+    documented way to say "this selector was not found".
+14. DKIM signatures are never verified. MailSentry checks published key
+    records only; it has no message to verify and no private key.
+15. Key size is derived locally from the decoded key: the DER modulus for RSA
+    (SubjectPublicKeyInfo, PKCS#1 fallback) and the 32-byte length for ed25519.
+    Other algorithms are reported as unsupported rather than guessed at.
+16. DKIM selector checks are sequential and capped at 20 per assessment. A
+    selector whose name resolves through a CNAME is followed by the resolver,
+    so the key can live at another provider while the result stays attributed
+    to the selector name the user supplied.
+17. No scoring, recommendations or reports include DKIM yet: Phase 6 wires the
+    result into the assessment, Phase 7 turns it into report output.
+18. DMARC is read only for the exact domain queried. RFC 7489 lets a subdomain
+    without its own record inherit the organizational domain's policy; MailSentry
+    does not yet walk up to the organizational domain, so such a subdomain shows
+    `NO_ANSWER` rather than the inherited policy. Deliberately deferred; a
+    candidate for the Phase 6 analyzer.
+19. `rua=`/`ruf=` destinations are validated as `mailto:` URIs but are never
+    fetched, and aggregate/forensic report XML is not parsed. MailSentry sends
+    no mail and makes no outbound connections beyond DNS.
+20. DMARC alignment (`adkim`/`aspf`) is reported, not evaluated: evaluating it
+    needs a signed message and its From domain, which a domain-only assessment
+    does not have.
+21. `pct` is reported as published. MailSentry does not model receiver sampling
+    or predict how many messages are affected.
 
 ## 9. Important Technical Decisions
 
@@ -364,23 +535,33 @@ Known limitations (by design, to be resolved in later phases):
 | Effective `all` qualifier follows `redirect` | `v=spf1 redirect=example.net` is a complete policy; reporting "no all mechanism" for it was factually wrong for receivers and would mislead the Phase 6 score. |
 | SPF macros accepted as syntax, never expanded | Real-world records use them (`exists:%{i}...`); rejecting them produced false "malformed record" findings. Expanding them needs message context the tool does not have. |
 | TXT set from the DNS table passed into the SPF checker | Avoids a second identical TXT query per assessment, and keeps one DNS failure from being reported twice in different words. |
-| `DomainChecks` dataclass instead of a growing tuple | One resolver pass now returns DNS, MX and SPF; a named shape keeps the CLI seam readable and testable as more checkers arrive. |
+| `DomainChecks` dataclass instead of a growing tuple | One resolver pass now returns DNS, MX, SPF, DKIM and DMARC; a named shape keeps the CLI seam readable and testable as more checkers arrive. |
 | README and this file are updated in the same task as the code | The project is a portfolio piece read by reviewers; a stale README that promises or omits features undermines it more than a missing feature. Documented output is copied from an actual CLI run, never hand-written. |
 | No scoring in the SPF module | `+all` is valid syntax with zero protective value. Reporting it as a warning and leaving points to Phase 6 keeps facts and judgement separate, as the scoring rules require. |
+| DKIM selectors are never guessed or enumerated | DNS has no selector index, so any list of "common selectors" would be a guess. Reporting a guess as a finding is worse than reporting NOT_CONFIRMED for the selectors the user actually named. |
+| DKIM `NOT_CONFIRMED` is separate from `FAIL` | A selector that was not found is unknown coverage, not proof that the domain does not sign mail. The scoring engine must be able to tell those apart (Phase 6). |
+| Revoked keys get their own `revoked` flag | `p=` empty is a deliberate RFC 6376 state, not a malformed record. Keeping it separate lets the display and later scoring distinguish "key rotated out" from "record broken". |
+| Tiny in-house DER reader instead of a crypto dependency | Only the RSA modulus length is needed, so ~40 lines of TLV parsing avoids adding `cryptography` or `pyasn1` to a read-only assessment tool. Invalid DER is reported as a malformed key, never trusted. |
+| Per-assessment selector cap of 20 | Each selector costs one TXT query; an unbounded user list (or a Phase 8 bulk import) could amplify one assessment into thousands of requests. The truncation is reported, not silent. |
+| DKIM key type/size shown only when a key was decoded | A revoked record still has a default `k=rsa`, so showing "rsa" implied a key existed. The display now reports what was actually learned, matching the project's honesty rule. |
+| Missing DMARC record is a finding, not an error | Many domains genuinely publish no DMARC; that is exactly what the assessment should report. `NO_ANSWER` with an explanation keeps the CLI exit code and the future score meaningful, unlike raising. |
+| DMARC effective subdomain policy is computed, not just echoed | Most records omit `sp`, and receivers then apply `p` to subdomains. Reporting only the raw tags would hide the effective policy, which is what a reader needs. |
+| `p=none` is a warning, not a failure | A monitoring-only policy is a common, deliberate first deployment step. Calling it broken would be wrong; the warning states that it does not block spoofing so Phase 6 can price it. |
+| Version position and duplicate records are errors | Receivers ignore a DMARC record whose `v=` is not first and ignore DMARC entirely when several records exist. Treating those as cosmetic warnings would overstate the policy in force. |
+| Report URIs validated but never fetched | `rua`/`ruf` can point anywhere; fetching them would turn a read-only assessment into outbound traffic to third parties. Syntax validation is enough for a config review. |
+| DMARC always costs exactly one extra TXT query | `_dmarc.<domain>` is a different owner name from the domain's own TXT records, so the set already collected for the DNS table cannot be reused. One bounded query per assessment is cheap and predictable. |
+| No organizational-domain fallback in Phase 5 | Walking up labels changes which policy is reported and needs its own rules (public-suffix aware). Reporting the exact name queried is honest and keeps Phase 5 bounded; the limitation is documented and can be added with the analyzer. |
 
 ## 10. Pending Tasks
 
-Phase 4 and beyond (in order):
+Phase 6 and beyond (in order):
 
-1. **Phase 4** — `modules/dkim_checker.py` + `--selectors` + `tests/test_dkim.py`
-   (`NOT_CONFIRMED` for missing selectors, malformed `p=`).
-2. **Phase 5** — `modules/dmarc_checker.py` + `tests/test_dmarc.py`.
-3. **Phase 6** — `core/analyzer.py`, `core/scoring.py`, `core/recommendations.py`,
+1. **Phase 6** — `core/analyzer.py`, `core/scoring.py`, `core/recommendations.py`,
    `core/runner.py`, `docs/scoring_methodology.md`, `tests/test_scoring.py`.
-4. **Phase 7** — `reports/pdf_report.py`, `json_report.py`, `csv_report.py`, `--format`, `--output`.
-5. **Phase 8** — `storage/database.py`, `history` command, `bulk` command with controlled concurrency.
-6. **Phase 9** — full test pass, coverage, Ruff clean, security review, README/docs polish.
-7. **Phase 10** — release: sample reports, screenshots, tag `v1.0`.
+2. **Phase 7** — `reports/pdf_report.py`, `json_report.py`, `csv_report.py`, `--format`, `--output`.
+3. **Phase 8** — `storage/database.py`, `history` command, `bulk` command with controlled concurrency.
+4. **Phase 9** — full test pass, coverage, Ruff clean, security review, README/docs polish.
+5. **Phase 10** — release: sample reports, screenshots, tag `v1.0`.
 
 Also pending: `utils/helpers.py` once shared helpers are genuinely needed;
 `tests` for report generation and database operations (Phases 7–8); and CI
@@ -388,38 +569,61 @@ configuration (optional, release phase).
 
 ## 11. Exact Next Step
 
-**Task: Phase 4 — DKIM selector checks (start here on resume).**
+**Task: Phase 6 — unified analyzer, scoring and recommendations (start here on resume).**
 
-- **File to work on:** `modules/dkim_checker.py` (new), `tests/test_dkim.py`
-  (new). Add `DKIMSelectorResult` / `DKIMResult` models to `core/models.py` and
-  a `render_dkim` helper to `cli/display.py`.
-- **What to implement:** `check_dkim(resolver, domain, selectors=...)` that
-  queries `selector._domainkey.<domain>` TXT via `DNSResolver.resolve_txt`
-  (never import dnspython), parses the `v=DKIM1; k=; p=; h=; s=; t=` tag list,
-  and reports per selector: record found and parseable; record missing
-  (`NOT_CONFIRMED` - never "DKIM disabled", because selectors cannot be
-  enumerated); `p=` empty (key revoked); malformed tag list or unsupported key
-  type. Validate the `p=` value as base64 and report the decoded key size, but
-  do not claim to verify signatures.
-- **CLI:** add `--selectors google,selector1` to `check` and `domain`; default to
-  no selectors (report `SKIPPED` for each, with a note explaining why), and wire
-  the result into `DomainChecks` the same way SPF is wired (`_collect_dns`).
-- **What NOT to do yet:** no scoring, no recommendations, no reports, no
-  signature verification. Do not modify `modules/dns_lookup.py` or
-  `modules/spf_checker.py` semantics.
-- **Prerequisites:** Phase 2 DNS layer and Phase 3 patterns (mocked resolver,
-  per-checker errors in the result); reuse `AppSettings` and `LookupStatus`.
-- **Expected result:** `domain example.com --selectors google` shows a DKIM
-  table with one row per selector, and a missing selector reads
-  `NOT_CONFIRMED`, not a failure.
-- **How to test:** `tests/test_dkim.py` must cover a valid record with a public
-  key, a missing selector (`NOT_CONFIRMED`), a revoked key (`p=`), malformed
-  tags/keys, a TXT timeout, and query-name construction. No network in unit
-  tests. Run `pytest tests/test_dkim.py -q`, then full `pytest -q` and
-  `ruff check .`.
-- **Then:** update this file (sections 3, 4, 5, 6, 7, 8, 9, 10, 11, 12).
+- **Files to work on:** `core/analyzer.py`, `core/scoring.py`,
+  `core/recommendations.py`, `core/runner.py`, `docs/scoring_methodology.md`
+  and `tests/test_scoring.py` (new); wire the result into `cli/display.py` and
+  `cli/commands.py`.
+- **What to implement:** one assessment object that turns the existing
+  `DomainChecks` (DNS, MX, SPF, DKIM, DMARC) into a list of findings with
+  `CheckStatus` and a human reason. Score 0-100 with documented, deterministic
+  weights: the score must be reproducible, explainable per component, and must
+  never count `UNKNOWN`/`NOT TESTED` as a failure (DKIM without selectors and a
+  DNS timeout are coverage gaps, not bad configuration). Add prioritized
+  remediation text per finding. `core/runner.py` exposes the one orchestration
+  call that CLI, reports (Phase 7) and bulk mode (Phase 8) can share.
+- **CLI:** render a score summary and breakdown after the existing tables; no
+  new flags and no change to the meaning of existing checks. Reports/output
+  flags stay in Phase 7.
+- **What NOT to do yet:** no report writers, no database/history, no bulk mode,
+  no signature verification, no message-level SPF/DKIM alignment, and no extra
+  network traffic beyond the existing checkers.
+- **Prerequisites:** Phases 2-5 result models, the `LookupStatus` vs
+  `CheckStatus` split, and the deliberate "findings are stored, not raised"
+  pattern.
+- **Expected result:** `domain example.com` shows a total score with a
+  component breakdown; a missing DMARC record visibly lowers the score while
+  untested DKIM does not silently count as a failure; each weakened finding
+  has a remediation line.
+- **How to test:** unit-test score boundaries, determinism, `UNKNOWN`
+  exclusion, component weights and recommendation mapping with constructed
+  results (no network); extend the offline CLI stub for the score panel. Run
+  `pytest tests/test_scoring.py -q`, then full `pytest -q`, `ruff check .` and
+  `ruff format --check .`.
+- **Then:** update this file (sections 3-12) and README in the same task, then
+  start Phase 7 (PDF/JSON/CSV reports, `--format`, `--output`).
 
 ## 12. Last Updated
+
+**2026-12-07** — Phase 5 (DMARC) completed: `modules/dmarc_checker.py` with
+`_dmarc.<domain>` lookup, `v/p/sp/pct/rua/ruf/adkim/aspf/fo/rf/ri` parsing and
+validation, effective subdomain-policy fallback, missing/duplicate record
+handling and monitoring-only warnings; `DMARCResult` model, `render_dmarc`,
+`DomainChecks.dmarc`, one extra TXT query per assessment, 49 new DMARC tests and
+5 new CLI tests (208 total passing), Ruff check and format clean. Live checks
+covered `google.com` (`p=reject`), `github.com` (`p=quarantine`/`sp=reject`),
+`iana.org` (`p=none`), `example.com`/`example.org` (strict, no `rua`) and
+`neverssl.com` (no DMARC record). No Phase 5 bugs were found. README updated in
+the same task.
+
+**2026-12-07** — Phase 4 (DKIM) completed: `modules/dkim_checker.py` with
+selector validation, tag parsing, base64/DER key inspection, revoked-key
+handling and a 20-selector cap; `DKIMSelectorResult`/`DKIMResult` models,
+`render_dkim`, `--selectors` on `check`/`domain`, 26 new DKIM tests (154 total
+passing) and Ruff clean. Live checks against `github.com`, `google.com` and
+`example.com` found and fixed one display bug (a revoked key showed a key
+size). README updated in the same task.
 
 **2026-12-04** — README brought in line with Phases 1–3: capability table,
 network-use note (read-only DNS for `domain`), real `domain example.com` output

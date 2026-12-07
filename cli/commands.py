@@ -21,6 +21,8 @@ from cli.display import (
     print_info,
     print_note,
     print_warning,
+    render_dkim,
+    render_dmarc,
     render_dns_records,
     render_domain_validation,
     render_email_validation,
@@ -28,8 +30,18 @@ from cli.display import (
     render_spf,
 )
 from core import PROJECT_NAME, __version__
-from core.models import AppSettings, DNSRecordSet, LookupStatus, MXRecordSet, SPFResult
+from core.models import (
+    AppSettings,
+    DKIMResult,
+    DMARCResult,
+    DNSRecordSet,
+    LookupStatus,
+    MXRecordSet,
+    SPFResult,
+)
 from core.validator import validate_domain, validate_email_address
+from modules.dkim_checker import check_dkim
+from modules.dmarc_checker import check_dmarc
 from modules.dns_lookup import DNSResolver, collect_dns_records
 from modules.mx_checker import check_mx
 from modules.spf_checker import check_spf
@@ -66,7 +78,11 @@ class MenuEntry:
 
 MENU_ENTRIES: tuple[MenuEntry, ...] = (
     MenuEntry(key="1", label="Check Email Address", available=True),
-    MenuEntry(key="2", label="Analyze Domain Security (DNS + MX + SPF)", available=True),
+    MenuEntry(
+        key="2",
+        label="Analyze Domain Security (DNS + MX + SPF + DKIM + DMARC)",
+        available=True,
+    ),
     MenuEntry(key="3", label="Bulk Analysis", available=False, target_phase="Phase 8"),
     MenuEntry(key="4", label="View Scan History", available=False, target_phase="Phase 8"),
     MenuEntry(key="5", label="Exit", available=True),
@@ -97,7 +113,7 @@ def main(  # noqa: PLR0913 - every CLI flag is a separate option by design
         "-t",
         min=1.0,
         max=60.0,
-        help="DNS query timeout in seconds (consumed by DNS checks from Phase 2).",
+        help="DNS query timeout in seconds.",
     ),
     quiet: bool = typer.Option(
         False,
@@ -135,11 +151,17 @@ def main(  # noqa: PLR0913 - every CLI flag is a separate option by design
 def check(
     ctx: typer.Context,
     email: str = typer.Argument(..., help="Email address to validate, e.g. security@example.com"),
+    selectors: str | None = typer.Option(
+        None,
+        "--selectors",
+        help="Comma-separated DKIM selectors to check, e.g. google,selector1.",
+    ),
 ) -> None:
-    """Validate an email address, then inspect its domain's DNS, MX and SPF records."""
+    """Validate an email address, then inspect its domain's DNS, MX, SPF, DKIM and DMARC."""
     settings = _settings(ctx)
+    selected = _parse_selectors(selectors)
     with error_boundary():
-        valid = _analyze_email(settings, email)
+        valid = _analyze_email(settings, email, selected)
 
     if not valid:
         raise typer.Exit(code=EXIT_INVALID_INPUT)
@@ -151,17 +173,47 @@ def domain(
     target: str = typer.Argument(
         ..., metavar="DOMAIN", help="Domain to validate, e.g. example.com"
     ),
+    selectors: str | None = typer.Option(
+        None,
+        "--selectors",
+        help="Comma-separated DKIM selectors to check, e.g. google,selector1.",
+    ),
 ) -> None:
-    """Validate a domain and inspect its DNS, MX and SPF configuration."""
+    """Validate a domain and inspect its DNS, MX, SPF, DKIM and DMARC configuration."""
     settings = _settings(ctx)
+    selected = _parse_selectors(selectors)
     with error_boundary():
-        usable = _analyze_domain(settings, target)
+        usable = _analyze_domain(settings, target, selected)
 
     if not usable:
         raise typer.Exit(code=EXIT_INVALID_INPUT)
 
 
-def _analyze_email(settings: AppSettings, raw: str) -> bool:
+def _parse_selectors(raw: str | None) -> tuple[str, ...]:
+    """Split a ``--selectors`` value into unique selector labels.
+
+    Syntax errors inside a single selector are reported per selector by the
+    DKIM checker, which is why only an empty list is rejected here.
+    """
+    if raw is None:
+        return ()
+    unique: list[str] = []
+    for part in raw.split(","):
+        selector = part.strip()
+        if selector and selector not in unique:
+            unique.append(selector)
+    if not unique:
+        raise typer.BadParameter(
+            "--selectors needs at least one selector name, e.g. --selectors google,selector1"
+        )
+    return tuple(unique)
+
+
+def _analyze_email(
+    settings: AppSettings,
+    raw: str,
+    selectors: tuple[str, ...] = (),
+) -> bool:
     """Validate one address, render it and query its domain.
 
     Returns:
@@ -174,13 +226,15 @@ def _analyze_email(settings: AppSettings, raw: str) -> bool:
     if not result.is_valid or not result.domain:
         return False
 
-    _render_dns_overview(settings, result.domain)
-    if not settings.quiet:
-        print_note("DKIM and DMARC analysis is added in Phases 4-5.")
+    _render_dns_overview(settings, result.domain, selectors)
     return True
 
 
-def _analyze_domain(settings: AppSettings, target: str) -> bool:
+def _analyze_domain(
+    settings: AppSettings,
+    target: str,
+    selectors: tuple[str, ...] = (),
+) -> bool:
     """Validate one domain, render it and query DNS/MX.
 
     Returns:
@@ -193,22 +247,28 @@ def _analyze_domain(settings: AppSettings, target: str) -> bool:
     if not result.is_valid or not result.domain:
         return False
 
-    missing = _render_dns_overview(settings, result.domain)
-    if not settings.quiet:
-        print_note("DKIM and DMARC checks are added in Phases 4-5.")
+    missing = _render_dns_overview(settings, result.domain, selectors)
     return not missing
 
 
-def _render_dns_overview(settings: AppSettings, domain: str) -> bool:
+def _render_dns_overview(
+    settings: AppSettings,
+    domain: str,
+    selectors: tuple[str, ...] = (),
+) -> bool:
     """Query and render DNS, MX and SPF for a domain.
 
     Returns:
         ``True`` when DNS definitively reports that the domain does not exist.
     """
-    checks = _collect_dns(settings, domain)
+    checks = _collect_dns(settings, domain, selectors)
     render_dns_records(checks.record_sets)
     render_mx_records(checks.mx_set)
     render_spf(checks.spf)
+    if checks.dkim is not None:
+        render_dkim(checks.dkim)
+    if checks.dmarc is not None:
+        render_dmarc(checks.dmarc)
 
     missing = any(record_set.status is LookupStatus.NOT_FOUND for record_set in checks.record_sets)
     if missing:
@@ -223,13 +283,21 @@ class DomainChecks:
     record_sets: tuple[DNSRecordSet, ...]
     mx_set: MXRecordSet
     spf: SPFResult
+    dkim: DKIMResult | None = None
+    dmarc: DMARCResult | None = None
 
 
-def _collect_dns(settings: AppSettings, domain: str) -> DomainChecks:
-    """One resolver, one pass: A/AAAA/TXT, MX and SPF for a domain.
+def _collect_dns(
+    settings: AppSettings,
+    domain: str,
+    selectors: tuple[str, ...] = (),
+) -> DomainChecks:
+    """One resolver, one pass: A/AAAA/TXT, MX, SPF, DKIM selectors and DMARC.
 
     The TXT set collected for the DNS table is handed to the SPF checker so the
-    same records are never queried twice.
+    same records are never queried twice. DKIM needs a per-selector name and
+    DMARC needs ``_dmarc.<domain>``, so both perform their own queries: DKIM
+    only for selectors the user supplied, DMARC always exactly once.
     """
     resolver = DNSResolver(settings)
     record_sets = collect_dns_records(resolver, domain)
@@ -241,6 +309,8 @@ def _collect_dns(settings: AppSettings, domain: str) -> DomainChecks:
         record_sets=record_sets,
         mx_set=check_mx(resolver, domain),
         spf=check_spf(resolver, domain, txt_set=txt_set),
+        dkim=check_dkim(resolver, domain, selectors),
+        dmarc=check_dmarc(resolver, domain),
     )
 
 

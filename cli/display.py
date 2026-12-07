@@ -19,6 +19,9 @@ from rich.table import Table
 from core.exceptions import MailSentryError
 from core.models import (
     CheckStatus,
+    DKIMResult,
+    DKIMSelectorResult,
+    DMARCResult,
     DNSRecordSet,
     DomainValidationResult,
     EmailValidationResult,
@@ -323,3 +326,171 @@ def render_spf(result: SPFResult) -> None:
         print_error(error)
     for warning in result.warnings:
         print_warning(warning)
+
+
+def render_dkim(result: DKIMResult) -> None:
+    """Render the DKIM selector checks of a domain.
+
+    A selector that was not found is shown as ``NOT_CONFIRMED``, not as a
+    failure: DNS has no selector index, so silence about one selector says
+    nothing about whether the domain signs mail with another one.
+    """
+    if not result.selectors:
+        console.print(
+            _result_table(
+                "DKIM Selectors",
+                [
+                    ("Domain", f"[bold]{result.domain}[/bold]"),
+                    ("Status", "[dim]NOT TESTED[/dim]"),
+                    (
+                        "Note",
+                        "DKIM selectors cannot be discovered from DNS; supply one or "
+                        "more with --selectors (e.g. --selectors google,selector1).",
+                    ),
+                ],
+            )
+        )
+        return
+
+    table = Table(
+        title="DKIM Selectors",
+        title_justify="left",
+        box=None,
+        pad_edge=False,
+        show_edge=False,
+    )
+    table.add_column("Selector", style="bold", no_wrap=True)
+    table.add_column("Verdict", no_wrap=True)
+    table.add_column("Key", no_wrap=True)
+    table.add_column("Query name", overflow="fold")
+    for selector_result in result.results:
+        table.add_row(
+            selector_result.selector,
+            _dkim_verdict_cell(selector_result),
+            _dkim_key_cell(selector_result),
+            selector_result.query_name,
+        )
+    console.print(table)
+
+    if result.error:
+        print_warning(result.error)
+
+    for selector_result in result.results:
+        prefix = f"[{selector_result.selector}] "
+        for error in selector_result.errors:
+            print_error(prefix + error)
+        for warning in selector_result.warnings:
+            print_warning(prefix + warning)
+        if selector_result.error:
+            print_error(prefix + selector_result.error)
+
+    print_note(
+        "NOT_CONFIRMED means this selector was not found - not that DKIM is disabled. "
+        "MailSentry inspects published keys only; it does not verify signatures."
+    )
+
+
+def _dkim_verdict_cell(result: DKIMSelectorResult) -> str:
+    """Map one selector result to a verdict and its colour."""
+    if result.is_usable:
+        return f"[{STATUS_STYLES[CheckStatus.PASS]}]CONFIRMED[/]"
+    if result.revoked:
+        return f"[{STATUS_STYLES[CheckStatus.WARNING]}]REVOKED[/]"
+    if result.status is LookupStatus.OK:
+        return f"[{STATUS_STYLES[CheckStatus.FAIL]}]INVALID[/]"
+    if result.status in {LookupStatus.NO_ANSWER, LookupStatus.NOT_FOUND}:
+        return f"[{STATUS_STYLES[CheckStatus.UNKNOWN]}]NOT_CONFIRMED[/]"
+    if result.status is LookupStatus.TIMEOUT:
+        return f"[{LOOKUP_STYLES[LookupStatus.TIMEOUT]}]TIMEOUT[/]"
+    if result.status is LookupStatus.SKIPPED:
+        return f"[{LOOKUP_STYLES[LookupStatus.SKIPPED]}]SKIPPED[/]"
+    return f"[{LOOKUP_STYLES[LookupStatus.ERROR]}]ERROR[/]"
+
+
+def _dkim_key_cell(result: DKIMSelectorResult) -> str:
+    """Describe the key type and size, only when a key was actually decoded."""
+    if not result.key_type or not result.key_bits:
+        return "[dim]-[/dim]"
+    return f"{result.key_type} ({result.key_bits}-bit)"
+
+
+def render_dmarc(result: DMARCResult) -> None:
+    """Render the DMARC policy of a domain.
+
+    The verdict is about the record (published and RFC 7489 compliant), not a
+    security score. Policy strength is shown as facts plus warnings, because
+    ``p=none`` can be a deliberate monitoring phase and Phase 6 owns scoring.
+    """
+    if result.status is not LookupStatus.OK:
+        rows = [
+            ("Domain", f"[bold]{result.domain}[/bold]"),
+            ("Status", f"[{LOOKUP_STYLES[result.status]}]{result.status.value}[/]"),
+        ]
+        if result.error:
+            rows.append(("Reason", result.error))
+        if result.status is LookupStatus.NO_ANSWER:
+            rows.append(
+                (
+                    "Note",
+                    "No DMARC record: receivers have no instructions for mail that "
+                    "fails SPF/DKIM alignment, so this domain is easier to spoof.",
+                )
+            )
+        console.print(_result_table("DMARC Policy", rows))
+        return
+
+    verdict = "VALID" if result.is_valid else "INVALID"
+    verdict_status = CheckStatus.PASS if result.is_valid else CheckStatus.FAIL
+    rows = [
+        ("Domain", f"[bold]{result.domain}[/bold]"),
+        ("Status", f"[{STATUS_STYLES[verdict_status]}]{verdict}[/]"),
+    ]
+    if result.record:
+        rows.append(("Record", result.record))
+    if len(result.records) > 1:
+        rows.append(("Duplicate records", " | ".join(result.records)))
+    if result.policy:
+        rows.append(("Policy (p)", result.policy))
+
+    effective = result.effective_subdomain_policy
+    if effective:
+        source = "sp" if result.subdomain_policy else "inherited from p"
+        rows.append(("Subdomain policy", f"{effective} ({source})"))
+
+    if result.pct is not None:
+        rows.append(("pct", f"{result.pct}%"))
+    else:
+        rows.append(("pct", "100% (default)"))
+
+    rows.append(
+        ("Aggregate reports (rua)", ", ".join(result.rua) if result.rua else "none requested")
+    )
+    if result.ruf:
+        rows.append(("Forensic reports (ruf)", ", ".join(result.ruf)))
+
+    alignment: list[str] = []
+    for name, value in (("DKIM", result.adkim), ("SPF", result.aspf)):
+        if value is None:
+            alignment.append(f"{name} relaxed (default)")
+        else:
+            alignment.append(f"{name} {'strict' if value == 's' else 'relaxed'}")
+    rows.append(("Alignment", ", ".join(alignment)))
+
+    if result.fo:
+        rows.append(("Failure options (fo)", result.fo))
+    if result.rf:
+        rows.append(("Report format (rf)", result.rf))
+    if result.ri is not None:
+        rows.append(("Report interval (ri)", f"{result.ri} s"))
+
+    console.print(_result_table("DMARC Policy", rows))
+
+    for error in result.errors:
+        print_error(error)
+    for warning in result.warnings:
+        print_warning(warning)
+
+    print_note(
+        "MailSentry reads the published DMARC policy only: it does not send mail "
+        "and does not fetch aggregate or forensic reports."
+    )

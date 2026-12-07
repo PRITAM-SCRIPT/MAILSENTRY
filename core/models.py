@@ -15,6 +15,21 @@ from pydantic import BaseModel, ConfigDict, Field
 SPF_LOOKUP_LIMIT = 10
 """DNS-querying terms allowed per SPF evaluation (RFC 7208 section 4.6.4)."""
 
+DKIM_SUPPORTED_KEY_TYPES = frozenset({"rsa", "ed25519"})
+"""Key algorithms this project can describe (RFC 6376 and RFC 8463)."""
+
+DMARC_POLICIES = frozenset({"none", "quarantine", "reject"})
+"""Values allowed in the DMARC ``p=`` and ``sp=`` tags (RFC 7489 section 6.3)."""
+
+DMARC_ALIGNMENT_MODES = frozenset({"r", "s"})
+"""Values allowed in ``adkim=`` and ``aspf=``: relaxed or strict alignment."""
+
+DMARC_FAILURE_OPTIONS = frozenset({"0", "1", "d", "s"})
+"""Values allowed in the DMARC failure-reporting ``fo=`` tag."""
+
+DMARC_REPORT_FORMATS = frozenset({"afrf", "iodef"})
+"""Report formats RFC 7489 defines for the ``rf=`` tag."""
+
 
 class CheckStatus(StrEnum):
     """Outcome of a single security check.
@@ -205,3 +220,141 @@ class SPFResult(BaseModel):
     def is_valid(self) -> bool:
         """Whether the published record parses and is RFC 7208 compliant."""
         return self.status is LookupStatus.OK and not self.errors
+
+
+class DKIMSelectorResult(BaseModel):
+    """Result of checking one DKIM selector of one domain.
+
+    A DKIM key lives at ``selector._domainkey.<domain>``, and selectors cannot
+    be enumerated from DNS, so a missing answer only means "this selector was
+    not found": it is reported as ``NO_ANSWER``/``NOT_FOUND`` and must never be
+    presented as "DKIM is disabled".
+
+    ``status`` is the DNS outcome; ``errors``/``warnings`` describe record
+    health. A published record with an empty ``p=`` tag is *revoked*, a
+    deliberate state, so it is flagged by ``revoked`` instead of being treated
+    as a malformed record.
+
+    ``tags`` keeps the parsed tag/value pairs in record order (a tuple, so the
+    model stays immutable and serialises to JSON without surprises).
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    domain: str
+    selector: str
+    query_name: str
+    status: LookupStatus
+    record: str | None = None
+    tags: tuple[tuple[str, str], ...] = ()
+    key_type: str | None = None
+    key_bits: int | None = None
+    revoked: bool = False
+    errors: tuple[str, ...] = ()
+    warnings: tuple[str, ...] = ()
+    error: str | None = None
+
+    @property
+    def is_usable(self) -> bool:
+        """Whether a parseable, non-revoked public key was found."""
+        return (
+            self.status is LookupStatus.OK
+            and self.record is not None
+            and not self.errors
+            and not self.revoked
+        )
+
+    def tag(self, name: str) -> str | None:
+        """Return the value of one parsed tag, or ``None`` when absent."""
+        return dict(self.tags).get(name)
+
+
+class DKIMResult(BaseModel):
+    """Result of checking every requested DKIM selector for one domain.
+
+    ``selectors`` is what was requested and ``results`` what was learned. An
+    empty ``selectors`` tuple means DKIM was not tested (no selectors supplied),
+    which is a gap in coverage, not a failure of the domain.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    domain: str
+    selectors: tuple[str, ...] = ()
+    results: tuple[DKIMSelectorResult, ...] = ()
+    error: str | None = None
+
+    @property
+    def confirmed(self) -> tuple[DKIMSelectorResult, ...]:
+        """Selector checks that found a usable public key."""
+        return tuple(result for result in self.results if result.is_usable)
+
+    @property
+    def not_confirmed(self) -> tuple[DKIMSelectorResult, ...]:
+        """Selector checks where no usable key was found (not a verdict)."""
+        return tuple(result for result in self.results if not result.is_usable)
+
+
+class DMARCResult(BaseModel):
+    """Result of analysing one domain's DMARC policy record.
+
+    DMARC (RFC 7489) publishes a policy in a TXT record at
+    ``_dmarc.<domain>``. That name is different from the domain's own TXT
+    records, so a DMARC check is always one extra query (unlike SPF, which
+    reuses the TXT set already collected for the DNS table).
+
+    ``status`` reports the DNS outcome; ``errors``/``warnings`` describe record
+    health and policy strength. A record that is published but invalid is
+    therefore ``OK`` at the DNS level and carries an error, exactly like SPF:
+    receivers may ignore an invalid DMARC record, and the tool must be able to
+    show both facts separately.
+
+    ``policy`` is the ``p=`` value, while ``effective_subdomain_policy`` is the
+    :attr:`subdomain_policy` (``sp=``) when explicitly published, otherwise the
+    parent policy. ``effective_pct`` applies the RFC 7489 default of 100 when
+    ``pct=`` is absent.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    domain: str
+    status: LookupStatus
+    records: tuple[str, ...] = ()
+    tags: tuple[tuple[str, str], ...] = ()
+    policy: str | None = None
+    subdomain_policy: str | None = None
+    pct: int | None = None
+    rua: tuple[str, ...] = ()
+    ruf: tuple[str, ...] = ()
+    adkim: str | None = None
+    aspf: str | None = None
+    fo: str | None = None
+    rf: str | None = None
+    ri: int | None = None
+    errors: tuple[str, ...] = ()
+    warnings: tuple[str, ...] = ()
+    error: str | None = None
+
+    @property
+    def record(self) -> str | None:
+        """The single DMARC record, or ``None`` when zero or several exist."""
+        return self.records[0] if len(self.records) == 1 else None
+
+    @property
+    def effective_subdomain_policy(self) -> str | None:
+        """``sp=`` when published, otherwise the parent ``p=`` policy."""
+        return self.subdomain_policy or self.policy
+
+    @property
+    def effective_pct(self) -> int:
+        """``pct=`` when published, otherwise the RFC 7489 default of 100."""
+        return self.pct if self.pct is not None else 100
+
+    @property
+    def is_valid(self) -> bool:
+        """Whether the published record parses and is RFC 7489 compliant."""
+        return self.status is LookupStatus.OK and not self.errors
+
+    def tag(self, name: str) -> str | None:
+        """Return the value of one parsed tag, or ``None`` when absent."""
+        return dict(self.tags).get(name)
